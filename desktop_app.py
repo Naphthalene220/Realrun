@@ -76,7 +76,7 @@ def main():
             while True:
                 time.sleep(0.25)
         else:
-            from launcher import acquire_gui_instance, activate_existing_instance
+            from launcher import WINDOW_TITLE, acquire_gui_instance, activate_existing_instance
             acquired = acquire_gui_instance()
             if args.takeover:
                 deadline = time.monotonic() + 15
@@ -89,7 +89,7 @@ def main():
             import webview
             webview.settings["OPEN_DEVTOOLS_IN_DEBUG"] = False
             webview.settings["ALLOW_FILE_URLS"] = False
-            window = webview.create_window("iOS RealRun · Device Console", url, width=1280, height=900, min_size=(960, 680), background_color="#11161d", text_select=True)
+            window = webview.create_window(WINDOW_TITLE, url, width=1280, height=900, min_size=(960, 680), background_color="#11171f", text_select=True)
             service.request_close = window.destroy
             map_window = {"window": None}
 

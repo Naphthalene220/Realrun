@@ -72,18 +72,20 @@ async def check_device():
 
 
 async def mount_connected(rsd):
+    """Return True only if this handshake already exposes a working DVT service."""
     from pymobiledevice3.exceptions import AlreadyMountedError
     from pymobiledevice3.services.mobile_image_mounter import auto_mount
 
     if await preparing(developer_services_ready(rsd), timeout=10):
         print("定位开发者服务已就绪，无需重复挂载镜像", flush=True)
-        return
+        return True
     try:
         await preparing(auto_mount(rsd))
     except AlreadyMountedError:
         print("开发者镜像已挂载，继续运行", flush=True)
     else:
         print("开发者镜像挂载成功", flush=True)
+    return False
 
 
 async def developer_services_ready(rsd):
@@ -112,7 +114,9 @@ async def developer_provider():
     serial = await device_serial()
     print("正在准备设备和开发者镜像...", flush=True)
     async with device_tunnel(serial) as rsd:
-        await mount_connected(rsd)
+        if await mount_connected(rsd):
+            yield rsd
+            return
     # Discover services again after mounting: the first handshake may precede DVT startup.
     # The second tunnel stays alive until clear() and both DTX contexts have closed.
     async with device_tunnel(serial) as rsd:
@@ -132,3 +136,11 @@ async def hold_ios(point_file):
 
     async with developer_provider() as rsd, ios_location(rsd) as location:
         await hold_point(location.set, point_file)
+
+
+async def clear_ios():
+    """Use a new session after a cable interruption. ios_location clears on exit."""
+    from run import ios_location
+
+    async with developer_provider() as rsd, ios_location(rsd):
+        print("正在恢复设备真实定位…", flush=True)

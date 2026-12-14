@@ -11,6 +11,61 @@ from session_control import RunStopped
 
 
 class IosSessionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_ready_service_uses_one_tunnel_until_location_cleanup(self):
+        events = []
+        rsd = object()
+
+        @asynccontextmanager
+        async def tunnel(serial):
+            events.append(("open", serial))
+            try:
+                yield rsd
+            finally:
+                events.append(("closed", serial))
+
+        async def locate(provider, *_):
+            self.assertIs(provider, rsd)
+            events.append(("locate", "selected"))
+
+        with patch("ios_session.device_serial", return_value="selected"), \
+             patch("ios_session.device_tunnel", tunnel), \
+             patch("ios_session.developer_services_ready", return_value=True), \
+             patch("run.run_on_provider", side_effect=locate):
+            await run_ios([], 3.5)
+        self.assertEqual(events, [("open", "selected"), ("locate", "selected"), ("closed", "selected")])
+
+    async def test_locked_client_is_closed_before_retry_or_cancel(self):
+        from driver.connect import get_usbmux_lockdownclient
+
+        locked = Mock(all_values={"PasswordProtected": True}, close=AsyncMock())
+        unlocked = Mock(all_values={"PasswordProtected": False}, close=AsyncMock())
+        with patch("driver.connect._connect_with_retry", side_effect=[locked, unlocked]), \
+             patch("driver.connect.interruptible_sleep", new_callable=AsyncMock):
+            self.assertIs(await get_usbmux_lockdownclient(), unlocked)
+        locked.close.assert_awaited_once()
+        unlocked.close.assert_not_awaited()
+        locked.close.reset_mock()
+        with patch("driver.connect._connect_with_retry", return_value=locked), \
+             patch("driver.connect.interruptible_sleep", side_effect=RunStopped()):
+            with self.assertRaises(RunStopped):
+                await get_usbmux_lockdownclient()
+        locked.close.assert_awaited_once()
+
+    async def test_manual_recovery_opens_a_fresh_channel_and_only_clears_location(self):
+        import ios_session
+
+        service = Mock(clear=AsyncMock(), set=AsyncMock())
+        @asynccontextmanager
+        async def context(*_):
+            yield service
+
+        with patch("ios_session.developer_provider", context), \
+             patch("pymobiledevice3.services.dvt.instruments.dvt_provider.DvtProvider", context), \
+             patch("pymobiledevice3.services.dvt.instruments.location_simulation.LocationSimulation", context):
+            await ios_session.clear_ios()
+        service.clear.assert_awaited_once()
+        service.set.assert_not_awaited()
+
     async def test_mount_uses_rsd_and_preserves_real_mount_errors(self):
         rsd = object()
         mount = AsyncMock(side_effect=RuntimeError("signing failed"))

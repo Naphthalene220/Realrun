@@ -3,10 +3,16 @@
 import ctypes
 import os
 import re
+import tempfile
 
 
 GRAPHICS_MODES = ("auto", "host", "swiftshader")
-MIRROR_VIDEO_OPTIONS = ("--max-size=1280", "--max-fps=30", "--video-bit-rate=4M", "--no-mouse-hover")
+
+
+def mirror_video_options(quality):
+    # RealRun's 720 × 1560 phone scales to 480 × 1040 without fractional dimensions.
+    size, bitrate = (1040, "3M") if quality == "light" else (1280, "4M")
+    return (f"--max-size={size}", "--max-fps=30", f"--video-bit-rate={bitrate}", "--no-mouse-hover")
 
 
 def host_memory_mb():
@@ -52,6 +58,45 @@ def graphics_failure(log):
         log, re.IGNORECASE))
 
 
+def _display_profile(width, height, density):
+    if min(width, height, density) <= 0:
+        return None
+    scale = min(1.0, 720 / min(width, height), 1600 / max(width, height))
+    if scale >= .95:
+        return None
+    return int(width * scale) // 2 * 2, int(height * scale) // 2 * 2, max(72, round(density * scale))
+
+
+def prepare_new_display(config):
+    """Resize only a freshly created Pixel AVD, before Android draws its first frame."""
+    try:
+        if not config.is_file() or config.is_symlink():
+            return False
+        original = config.read_text(encoding="utf-8")
+        pattern = re.compile(r"^(hw\.lcd\.(width|height|density)[ \t]*=[ \t]*)(\d+)[ \t]*$", re.MULTILINE)
+        fields = pattern.findall(original)
+        if len(fields) != 3 or len({key for _, key, _ in fields}) != 3:
+            return False
+        profile = _display_profile(**{key: int(number) for _, key, number in fields})
+        if not profile:
+            return False
+        target = dict(zip(("width", "height", "density"), profile))
+        updated = pattern.sub(lambda m: m[1] + str(target[m[2]]), original)
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=config.parent, delete=False) as handle:
+                temporary = handle.name
+                handle.write(updated)
+            os.replace(temporary, config)
+        finally:
+            if temporary and os.path.exists(temporary):
+                os.unlink(temporary)
+        return True
+    except (OSError, ValueError):
+        # Fall back to the normal post-boot display optimization.
+        return False
+
+
 def optimize_display(device, message=lambda _: None):
     """Reduce default high-DPI phone rendering; respect existing user overrides."""
     size = device.command("shell", "wm", "size")
@@ -62,14 +107,11 @@ def optimize_display(device, message=lambda _: None):
     dpi = re.search(r"Physical density:\s*(\d+)", density)
     if not dimensions or not dpi:
         return
-    width, height = map(int, dimensions.groups())
-    if min(width, height) <= 0:
+    profile = _display_profile(int(dimensions[1]), int(dimensions[2]), int(dpi[1]))
+    if not profile:
         return
-    scale = min(1.0, 720 / min(width, height), 1600 / max(width, height))
-    if scale >= .95:
-        return
-    target = f"{int(width * scale) // 2 * 2}x{int(height * scale) // 2 * 2}"
-    target_dpi = str(max(72, round(int(dpi[1]) * scale)))
+    width, height, density = profile
+    target, target_dpi = f"{width}x{height}", str(density)
     try:
         device.command("shell", "wm", "size", target)
         device.command("shell", "wm", "density", target_dpi)

@@ -1,6 +1,8 @@
 """App downloads and an official, verified scrcpy runtime for the desktop shell."""
 
 import hashlib
+import hmac
+from http.client import IncompleteRead
 import json
 import os
 from pathlib import Path
@@ -8,21 +10,21 @@ import re
 import shutil
 import struct
 import tempfile
+import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
 
 from app_info import APP_VERSION
-from app_settings import data_dir
+from app_settings import data_dir, save_json
 from session_control import raise_if_stopped
 
 
 APPS = {
     "tyys": {"name": "浙大体艺", "package": "net.crigh.mysport",
-             "activity": "net.crigh.cgsport.ui.activity.ZdSplashActivity",
              "certificate": "0bd006a62fdbcc4da28432e869b19126832f17f6c88056ca2f3dfc4bb0d89f71"},
     "ding": {"name": "钉钉", "package": "com.alibaba.android.rimet",
-             "activity": "com.alibaba.android.rimet.biz.LaunchHomeActivity",
              "certificate": "a680d36e6014d4d7b5ec64dc79b576ebe96a48c6dca9121355c946c900e926f2"},
 }
 ANDROID_AGENT = "Mozilla/5.0 (Linux; Android 15; Pixel 5) AppleWebKit/537.36 Chrome/131.0.0.0 Mobile Safari/537.36"
@@ -111,33 +113,76 @@ def _app_url(key, url):
         raise ValueError("APK 下载没有指向已知官方站点。")
 
 
+def _transfer(url, output, validator, progress, expected_size):
+    """Retry transient transfers. Append only if the server confirms the original range."""
+    opener = urllib.request.build_opener(DownloadRedirects(validator))
+    host = urllib.parse.urlsplit(url).hostname
+    headers = {"User-Agent": f"RealRun/{APP_VERSION}" if host == "github.com" else ANDROID_AGENT}
+    if host == "www.dingtalk.com":
+        headers["Referer"] = "https://www.dingtalk.com/download"
+    limit = expected_size or 512 * 1024 * 1024
+    count, total, tag = 0, 0, ""
+    digest = hashlib.sha256()
+    for attempt in range(3):
+        raise_if_stopped()
+        request = urllib.request.Request(url, headers=headers)
+        resume = bool(tag and 0 < count < total)
+        if resume:
+            request.add_header("Range", f"bytes={count}-")
+            request.add_header("If-Range", tag)
+        try:
+            with opener.open(request, timeout=30) as response:
+                validator(response.geturl())
+                declared = int(response.headers.get("Content-Length") or 0)
+                etag = response.headers.get("ETag") or ""
+                if response.status == 206:
+                    interval = response.headers.get("Content-Range")
+                    if (not resume or interval != f"bytes {count}-{total - 1}/{total}"
+                            or (etag and etag != tag) or (declared and declared != total - count)):
+                        raise ValueError("下载续传范围或版本不一致，请重新下载。")
+                else:
+                    # If-Range may return a fresh 200 response when the file changed.
+                    if expected_size and declared and declared != expected_size:
+                        raise ValueError("下载文件大小与发布信息不符。")
+                    output.seek(0)
+                    output.truncate()
+                    count, total = 0, expected_size or declared
+                    digest = hashlib.sha256()
+                    tag = etag if re.fullmatch(r'"[^"\r\n]+"', etag) else ""
+                if declared > limit or total > limit:
+                    raise ValueError("下载文件大小超出限制。")
+                while chunk := response.read(256 * 1024):
+                    raise_if_stopped()
+                    count += len(chunk)
+                    if count > (total or limit):
+                        raise ValueError("下载文件大小超出限制。")
+                    output.write(chunk)
+                    digest.update(chunk)
+                    if progress:
+                        progress(count, total)
+            if total and count != total:
+                raise IncompleteRead(b"", total - count)
+            return digest.hexdigest()
+        except (ConnectionError, TimeoutError, IncompleteRead, urllib.error.URLError) as error:
+            if isinstance(error, urllib.error.HTTPError) and error.code not in (408, 429, 500, 502, 503, 504):
+                raise RuntimeError(f"下载请求失败（HTTP {error.code}），请检查网络或稍后重试。") from error
+            if attempt == 2:
+                raise RuntimeError("下载中断，自动重试未成功。请检查网络后重试。") from error
+            for _ in range(5 * (attempt + 1)):
+                raise_if_stopped()
+                time.sleep(.2)
+
+
 def download_file(url, target, validator, progress=None, expected_hash=None, expected_size=None, validate_file=None):
     validator(url)
     target = Path(target)
     target.parent.mkdir(parents=True, exist_ok=True)
-    opener = urllib.request.build_opener(DownloadRedirects(validator))
-    request = urllib.request.Request(url, headers={"User-Agent": ANDROID_AGENT, "Referer": "https://www.dingtalk.com/download"})
     fd, temporary = tempfile.mkstemp(prefix="download-", suffix=".part", dir=target.parent)
-    count, digest = 0, hashlib.sha256()
     try:
-        with os.fdopen(fd, "wb") as output, opener.open(request, timeout=30) as response:
-            validator(response.geturl())
-            declared = int(response.headers.get("Content-Length") or 0)
-            limit = expected_size or 512 * 1024 * 1024
-            if declared > limit:
-                raise ValueError("下载文件大小超出限制。")
-            while chunk := response.read(256 * 1024):
-                raise_if_stopped()
-                count += len(chunk)
-                if count > limit:
-                    raise ValueError("下载文件大小超出限制。")
-                output.write(chunk)
-                digest.update(chunk)
-                if progress:
-                    progress(count, expected_size or declared)
-        if expected_size and count != expected_size or declared and count != declared:
-            raise ValueError("下载文件不完整。")
-        if expected_hash and digest.hexdigest() != expected_hash:
+        with os.fdopen(fd, "wb") as output:
+            digest = _transfer(url, output, validator, progress, expected_size)
+        raise_if_stopped()
+        if expected_hash and not hmac.compare_digest(digest, expected_hash):
             raise ValueError("下载文件 SHA256 校验失败。")
         if validate_file:
             validate_file(Path(temporary))
@@ -147,13 +192,34 @@ def download_file(url, target, validator, progress=None, expected_hash=None, exp
         Path(temporary).unlink(missing_ok=True)
 
 
-def download_app(key, progress=None):
+def download_app(key, progress=None, *, use_cache=False, home=None):
     if key not in APPS:
         raise ValueError("未知应用。")
+    target = data_dir() / "downloads" / ("tyys.apk" if key == "tyys" else "dingtalk.apk")
+
+    def verify(path):
+        if apk_certificate(path) != APPS[key]["certificate"]:
+            raise ValueError("APK 签名证书与已核对的官方版本不一致，已停止安装。")
+
+    if use_cache:
+        candidates = [target]
+        if home:
+            pattern = "ZjuTyys*.apk" if key == "tyys" else "DingTalk*.apk"
+            candidates.extend(sorted((Path(home) / "apks").glob(pattern), reverse=True))
+        for candidate in candidates:
+            raise_if_stopped()
+            try:
+                if not candidate.is_file():
+                    continue
+                verify(candidate)
+            except (ValueError, OSError, zipfile.BadZipFile, struct.error):
+                continue
+            return candidate
     url = "https://www.dingtalk.com/android/d/"
     if key == "tyys":
         request = urllib.request.Request("http://tyys.zju.edu.cn/cgapp-server/qrcode/download", headers={"User-Agent": ANDROID_AGENT})
-        with urllib.request.urlopen(request, timeout=20) as response:
+        opener = urllib.request.build_opener(DownloadRedirects(lambda link: _app_url(key, link)))
+        with opener.open(request, timeout=20) as response:
             page = response.read(512 * 1024).decode("utf-8")
         match = re.search(r'href=["\']([^"\']+\.apk)["\']', page, re.I)
         if not match:
@@ -161,12 +227,6 @@ def download_app(key, progress=None):
         url = urllib.parse.urljoin("http://tyys.zju.edu.cn", match[1])
         parts = urllib.parse.urlsplit(url)
         url = urllib.parse.urlunsplit(parts._replace(path=urllib.parse.quote(urllib.parse.unquote(parts.path), safe="/")))
-    target = data_dir() / "downloads" / ("tyys.apk" if key == "tyys" else "dingtalk.apk")
-
-    def verify(path):
-        if apk_certificate(path) != APPS[key]["certificate"]:
-            raise ValueError("APK 签名证书与已核对的官方版本不一致，已停止安装。")
-
     return download_file(url, target, lambda link: _app_url(key, link), progress, validate_file=verify)
 
 
@@ -187,26 +247,33 @@ def find_scrcpy(configured=""):
     return Path(found) if found else None
 
 
-def ensure_scrcpy(progress=None, configured=""):
+def ensure_scrcpy(progress=None, configured="", *, refresh=False):
     found = find_scrcpy(configured)
-    if found:
+    if found and (configured or not refresh):
         return found
     request = urllib.request.Request("https://api.github.com/repos/Genymobile/scrcpy/releases/latest", headers={"User-Agent": f"RealRun/{APP_VERSION}", "Accept": "application/vnd.github+json"})
     with urllib.request.urlopen(request, timeout=20) as response:
         release = json.loads(response.read(1024 * 1024))
-    version = release.get("tag_name", "")
-    if not re.fullmatch(r"v\d+\.\d+\.\d+", version):
+    version = release.get("tag_name")
+    if (release.get("draft") or release.get("prerelease") or not isinstance(version, str)
+            or not re.fullmatch(r"v\d+\.\d+(?:\.\d+)?", version)):
         raise ValueError("手机窗口工具版本信息无效。")
     name = f"scrcpy-win64-{version}.zip"
     asset = next((item for item in release.get("assets", []) if item.get("name") == name), None)
     if not asset or not re.fullmatch(r"sha256:[a-f0-9]{64}", asset.get("digest") or ""):
         raise ValueError("手机窗口工具缺少下载校验信息。")
     expected_url = f"https://github.com/Genymobile/scrcpy/releases/download/{version}/{name}"
-    if asset.get("browser_download_url") != expected_url or not 0 < asset.get("size", 0) < 150 * 1024 * 1024:
+    size = asset.get("size")
+    if (asset.get("browser_download_url") != expected_url or type(size) is not int
+            or not 0 < size < 150 * 1024 * 1024):
         raise ValueError("手机窗口工具下载信息无效。")
     tools = data_dir() / "tools"
-    archive = download_file(expected_url, tools / name, _github_url, progress, asset["digest"][7:], asset["size"])
     destination = (tools / version).resolve()
+    if not destination.is_relative_to(tools.resolve()):
+        raise ValueError("手机窗口工具目标目录无效。")
+    if found and found.resolve().is_relative_to(destination):
+        return found
+    archive = download_file(expected_url, tools / name, _github_url, progress, asset["digest"][7:], asset["size"])
     destination.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(archive) as source:
         entries = source.infolist()
@@ -221,5 +288,5 @@ def ensure_scrcpy(progress=None, configured=""):
     if len(executables) != 1:
         raise ValueError("手机窗口工具压缩包内容无效。")
     metadata = tools / "scrcpy.json"
-    metadata.write_text(json.dumps({"version": version, "path": str(executables[0])}), encoding="utf-8")
+    save_json(metadata, {"version": version, "path": str(executables[0])})
     return executables[0]

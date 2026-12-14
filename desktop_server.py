@@ -66,7 +66,8 @@ class DesktopServer:
                     return
                 data = path.read_bytes()
                 self.send_response(200)
-                types = {".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".html": "text/html; charset=utf-8", ".geojson": "application/geo+json"}
+                types = {".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8",
+                         ".html": "text/html; charset=utf-8", ".geojson": "application/geo+json", ".svg": "image/svg+xml"}
                 self.send_header("Content-Type", types.get(path.suffix, mimetypes.guess_type(path.name)[0] or "application/octet-stream"))
                 self.send_header("Content-Length", str(len(data)))
                 self.send_header("Cache-Control", "no-cache")

@@ -9,10 +9,14 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import time
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from android_performance import mirror_video_options
 
-def measure(adb, serial, scrcpy, output, optimized=False):
+
+def measure(adb, serial, scrcpy, output, optimized=False, quality="balanced"):
     output = Path(output).resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
 
@@ -31,10 +35,12 @@ def measure(adb, serial, scrcpy, output, optimized=False):
     time.sleep(2)
     shell("dumpsys", "gfxinfo", "com.android.settings", "reset")
     arguments = [scrcpy, "--serial", serial, "--no-audio", "--no-playback", "--no-window",
-                 "--no-control", "--time-limit=14", "--max-size=1280",
+                 "--no-control", "--time-limit=14",
                  "--record=" + str(output.with_suffix(".mp4"))]
     if optimized:
-        arguments.extend(("--max-fps=30", "--video-bit-rate=4M"))
+        arguments.extend(option for option in mirror_video_options(quality) if option != "--no-mouse-hover")
+    else:
+        arguments.append("--max-size=1280")
     result["mirror_arguments"] = arguments[1:]
     log_path = output.with_suffix(".scrcpy.log")
     with log_path.open("w", encoding="utf-8") as log:
@@ -84,5 +90,6 @@ if __name__ == "__main__":
     parser.add_argument("--scrcpy", required=True)
     parser.add_argument("--output", required=True)
     parser.add_argument("--optimized", action="store_true")
+    parser.add_argument("--quality", choices=("balanced", "light"), default="balanced")
     args = parser.parse_args()
     measure(**vars(args))

@@ -17,9 +17,9 @@ def version_info(filename):
         ffi=FixedFileInfo(filevers=version_numbers, prodvers=version_numbers, mask=0x3f,
                           flags=0, OS=0x40004, fileType=1, subtype=0, date=(0, 0)),
         kids=[StringFileInfo([StringTable("040904B0", [
-            StringStruct("FileDescription", "iOS RealRun"),
+            StringStruct("FileDescription", "RealRun"),
             StringStruct("FileVersion", app_version),
-            StringStruct("ProductName", "iOS RealRun"),
+            StringStruct("ProductName", "RealRun"),
             StringStruct("ProductVersion", app_version),
             StringStruct("OriginalFilename", filename),
         ])]), VarFileInfo([VarStruct("Translation", [0x409, 1200])])],
@@ -89,12 +89,17 @@ desktop_datas.extend(collect_data_files("webview"))
 desktop_datas.extend(collect_data_files("pythonnet"))
 desktop_datas.extend(copy_metadata("pywebview"))
 desktop_binaries = collect_dynamic_libs("webview") + collect_dynamic_libs("clr_loader")
+# pymobiledevice3 imports these only for its interactive developer shell. The worker
+# uses the device APIs directly and never starts an IPython session.
+shell_excludes = ["IPython", "jedi"]
 launcher_analysis = Analysis([str(root / "desktop_app.py")], pathex=[str(root)], datas=desktop_datas, binaries=desktop_binaries,
                              hiddenimports=["webview.platforms.winforms", "webview.platforms.edgechromium"],
-                             excludes=["PyQt5", "PyQt6", "PySide2", "PySide6", "webview.platforms.gtk", "webview.platforms.qt", "webview.platforms.cef", "webview.platforms.android", "webview.platforms.cocoa"], noarchive=False)
-worker_analysis = Analysis([str(root / "worker.py")], pathex=[str(root)], datas=route_datas, binaries=binaries, hiddenimports=hiddenimports, noarchive=False)
+                             excludes=shell_excludes + ["PyQt5", "PyQt6", "PySide2", "PySide6", "webview.platforms.gtk", "webview.platforms.qt", "webview.platforms.cef", "webview.platforms.android", "webview.platforms.cocoa"], noarchive=False)
+worker_analysis = Analysis([str(root / "worker.py")], pathex=[str(root)], datas=route_datas, binaries=binaries,
+                           hiddenimports=hiddenimports, excludes=shell_excludes, noarchive=False)
 
-launcher = EXE(PYZ(launcher_analysis.pure), launcher_analysis.scripts, [], exclude_binaries=True, name="iOSRealRun", debug=False, bootloader_ignore_signals=False, strip=False, upx=False, console=False, uac_admin=False, version=version_info("iOSRealRun.exe"))
-worker = EXE(PYZ(worker_analysis.pure), worker_analysis.scripts, [], exclude_binaries=True, name="iOSRealRun-worker", debug=False, bootloader_ignore_signals=False, strip=False, upx=False, console=True, version=version_info("iOSRealRun-worker.exe"))
+icon = str(root / "assets" / "RealRun.ico")
+launcher = EXE(PYZ(launcher_analysis.pure), launcher_analysis.scripts, [], exclude_binaries=True, name="iOSRealRun", debug=False, bootloader_ignore_signals=False, strip=False, upx=False, console=False, uac_admin=False, icon=icon, version=version_info("iOSRealRun.exe"))
+worker = EXE(PYZ(worker_analysis.pure), worker_analysis.scripts, [], exclude_binaries=True, name="iOSRealRun-worker", debug=False, bootloader_ignore_signals=False, strip=False, upx=False, console=True, icon=icon, version=version_info("iOSRealRun-worker.exe"))
 
 coll = COLLECT(launcher, worker, launcher_analysis.binaries, launcher_analysis.datas, worker_analysis.binaries, worker_analysis.datas, strip=False, upx=False, name="iOSRealRun")

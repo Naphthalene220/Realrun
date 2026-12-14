@@ -6,17 +6,36 @@ import sys
 from pathlib import Path
 
 from app_info import APP_VERSION
-from app_settings import DEFAULTS, validate_run
+from app_settings import DEFAULTS, ROUTES, validate_run
 from session_control import RunStopped, raise_if_stopped
 
 
-def apply_profile(variation, profile):
+def apply_profile(variation, profile, distance_km=None):
     result = dict(variation or {})
+    if distance_km is not None:
+        result["targetDistance"] = float(distance_km) * 1000
     if profile:
         for key in ("cvPercent", "correlationTime", "fatiguePercent", "lapPercent"):
             result.pop(key, None)
         result["profile"] = profile
     return result
+
+
+def diagnose_runtime():
+    """Check frozen imports and route data offline without connecting to any device."""
+    from driver.connect import get_usbmux_lockdownclient
+    from pymobiledevice3.cli.lockdown import async_cli_start_tunnel
+    from pymobiledevice3.remote.userspace_tunnel import UserspaceRsdTunnel
+    from pymobiledevice3.services.mobile_image_mounter import auto_mount
+    from pymobiledevice3.services.dvt.instruments.dvt_provider import DvtProvider
+    from pymobiledevice3.services.dvt.instruments.location_simulation import LocationSimulation
+    from android_workspace import ensure_device
+    from util.route import load_route
+    root = Path(__file__).resolve().parent
+    for name in ROUTES:
+        if len(load_route(root / name)) < 2:
+            raise ValueError(f"路线数据不完整：{name}")
+    print(f"RealRun {APP_VERSION} · iOS / Android 依赖加载成功，{len(ROUTES)} 条路线可用。")
 
 
 async def check_device():
@@ -43,13 +62,21 @@ def run_main(args):
 
     route_path = (Path(__file__).resolve().parent / args.route).resolve()
     loc = load_route(route_path)
-    variation = apply_profile(getattr(config.config, "speedVariation", {}), args.profile)
+    variation = apply_profile(getattr(config.config, "speedVariation", {}), args.profile, args.distance_km)
     duration = args.minutes * 60 if args.minutes > 0 else None
     run_async(run_ios(loc, args.speed, duration, variation))
 
 
 async def android_action(args):
     from android_emulator import AndroidEmulator, run_android
+
+    if args.start_emulator and args.headless and (args.android_home or not args.avd or args.managed):
+        from android_workspace import ensure_device
+        settings = {"sdk": args.sdk, "avd": args.avd, "serial": args.serial,
+                    "android_home": args.android_home, "android_gpu": args.gpu}
+        device = await asyncio.to_thread(ensure_device, settings, lambda text: print(text, flush=True))
+        print("Android 模拟器已就绪：" + device.serial, flush=True)
+        return
 
     device = AndroidEmulator(args.sdk or None, args.serial or None)
     if args.list_android:
@@ -75,14 +102,15 @@ async def android_action(args):
 
         serial = await asyncio.to_thread(device.check)
         async with EmulatorLocation(serial) as location:
-            await hold_point(partial(location.set, stationary=True), args.hold_point)
+            await hold_point(partial(location.set, stationary=True), args.hold_point,
+                             check_connection=location.check_connection)
     elif args.run:
         import config
         from util.route import load_route
 
         route_path = (Path(__file__).resolve().parent / args.route).resolve()
         loc = load_route(route_path)
-        variation = apply_profile(getattr(config.config, "speedVariation", {}), args.profile)
+        variation = apply_profile(getattr(config.config, "speedVariation", {}), args.profile, args.distance_km)
         await run_android(loc, args.speed, args.minutes, variation, args.sdk, args.serial)
     else:
         raise ValueError("Android 模式支持 --check、--run、--list-android、--start-emulator、--install-apk。")
@@ -98,9 +126,11 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--version", action="version", version=APP_VERSION)
     actions = parser.add_mutually_exclusive_group(required=True)
+    actions.add_argument("--diagnose-runtime", action="store_true", help="离线检查设备依赖和内置路线")
     actions.add_argument("--tunnel", action="store_true")
     actions.add_argument("--check", action="store_true")
     actions.add_argument("--mount", action="store_true")
+    actions.add_argument("--clear-location", action="store_true", help="重新连接 iPhone 或 iPad 并清除模拟定位")
     actions.add_argument("--run", action="store_true")
     actions.add_argument("--hold-point", type=Path, help=argparse.SUPPRESS)
     actions.add_argument("--list-android", action="store_true")
@@ -108,6 +138,8 @@ def main():
     actions.add_argument("--install-apk", metavar="APK")
     parser.add_argument("--backend", choices=("ios", "android"), default="ios")
     parser.add_argument("--sdk", default="")
+    parser.add_argument("--android-home", default="", help="无窗口启动时复用桌面版的虚拟设备数据目录")
+    parser.add_argument("--managed", action="store_true", help="从桌面版的虚拟手机目录创建或连接设备")
     parser.add_argument("--serial", default="")
     parser.add_argument("--avd", default="")
     parser.add_argument("--headless", action="store_true", help="启动 Android 模拟器时不显示窗口")
@@ -117,13 +149,18 @@ def main():
     parser.add_argument("--speed", type=float, default=float(DEFAULTS["speed"]))
     parser.add_argument("--profile", default=None)
     parser.add_argument("--minutes", type=int, default=30)
+    parser.add_argument("--distance-km", type=float, help="目标公里数，0 表示仅按时长停止，省略时沿用配置文件")
     args = parser.parse_args()
+    if (args.managed or args.android_home) and not (args.backend == "android" and args.start_emulator and args.headless):
+        parser.error("--managed 和 --android-home 需要同时启用 --backend android --start-emulator --headless")
     if args.events:
         os.environ["IOSREALRUN_EVENTS"] = "1"
     try:
-        validate_run(args.speed, args.minutes)
+        validate_run(args.speed, args.minutes, args.distance_km)
         raise_if_stopped()
-        if args.backend == "android":
+        if args.diagnose_runtime:
+            diagnose_runtime()
+        elif args.backend == "android":
             asyncio.run(android_action(args))
         elif args.list_android or args.start_emulator or args.install_apk:
             parser.error("Android 操作需要 --backend android")
@@ -135,6 +172,9 @@ def main():
         elif args.mount:
             from ios_session import run_async
             run_async(mount_image())
+        elif args.clear_location:
+            from ios_session import clear_ios, run_async
+            run_async(clear_ios())
         elif args.hold_point:
             from ios_session import hold_ios, run_async
             run_async(hold_ios(args.hold_point))

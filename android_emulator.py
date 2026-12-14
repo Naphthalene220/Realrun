@@ -22,12 +22,23 @@ class GraphicsStartupError(RuntimeError):
     pass
 
 
+def emulator_port(serial):
+    match = re.fullmatch(r"emulator-(\d{4})", serial)
+    if not match or not 5554 <= int(match[1]) <= 5584 or int(match[1]) % 2:
+        raise ValueError("设备编号需为 emulator-5554 至 emulator-5584 的偶数编号。")
+    return int(match[1])
+
+
 def sdk_roots(sdk=None):
-    roots = [sdk, os.environ.get("ANDROID_HOME"), os.environ.get("ANDROID_SDK_ROOT")]
+    if sdk:
+        return [Path(sdk).expanduser()]
+    roots = [os.environ.get("ANDROID_HOME"), os.environ.get("ANDROID_SDK_ROOT")]
     if os.environ.get("LOCALAPPDATA"):
         roots.append(str(Path(os.environ["LOCALAPPDATA"]) / "Android" / "Sdk"))
-    roots.extend((str(Path.home() / "Android" / "Sdk"), "D:/Android/Sdk"))
-    return [Path(root).expanduser() for root in roots if root]
+    roots.extend((str(Path.home() / "Android" / "Sdk"), "D:/Android/Sdk", "C:/Android/Sdk"))
+    if emulator := shutil.which("emulator"):
+        roots.append(str(Path(emulator).resolve().parent.parent))
+    return list(dict.fromkeys(Path(root).expanduser() for root in roots if root))
 
 
 def find_tool(name, sdk=None):
@@ -44,13 +55,18 @@ def find_tool(name, sdk=None):
     raise RuntimeError(f"未找到 {name}。请安装 Android SDK 的 {folder} 组件，并选择 SDK 目录。")
 
 
-def run_command(command, timeout=15):
+def command_environment(executable):
     environment = os.environ.copy()
-    if Path(command[0]).stem.lower() == "adb":
+    if Path(executable).stem.lower() == "adb":
         # Some Windows installations have an unwritable adb.log in the shared temp folder.
         temporary = data_dir() / "android-temp"
         temporary.mkdir(parents=True, exist_ok=True)
         environment.update({name: str(temporary) for name in ("TMP", "TEMP", "TMPDIR")})
+    return environment
+
+
+def run_command(command, timeout=15):
+    environment = command_environment(command[0])
     try:
         result = external_run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                 text=True, encoding="utf-8", errors="replace", timeout=timeout,
@@ -68,6 +84,7 @@ class AndroidEmulator:
         self.sdk = sdk
         self.adb = find_tool("adb", sdk)
         self.serial = serial or None
+        self.progress = lambda text: print(text, flush=True)
 
     def devices(self):
         output = run_command([self.adb, "devices"])
@@ -103,13 +120,44 @@ class AndroidEmulator:
             raise RuntimeError("Android 模拟器正在开机，请稍后重试。")
         return self.serial
 
-    def install_apk(self, apk):
+    def install_apk(self, apk, message=None):
         path = Path(apk).expanduser().resolve()
         if path.suffix.lower() != ".apk" or not path.is_file():
             raise ValueError("请选择存在的 .apk 安装文件。")
         self.check()
-        output = self.command("install", "-r", str(path), timeout=180)
-        if "Success" not in output.splitlines():
+        raise_if_stopped()
+        started = time.monotonic()
+        next_report = started
+        process = external_popen([self.adb, "-s", self.serial, "install", "-r", str(path)],
+                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                 text=True, encoding="utf-8", errors="replace", creationflags=CREATE_NO_WINDOW,
+                                 env=command_environment(self.adb))
+        try:
+            while True:
+                try:
+                    output, _ = process.communicate(timeout=1)
+                    break
+                except subprocess.TimeoutExpired:
+                    raise_if_stopped()
+                    now = time.monotonic()
+                    if now - started >= 600:
+                        raise RuntimeError("应用安装超过 10 分钟。请刷新应用列表，确认安装结果并检查虚拟手机剩余空间。")
+                    if message and now >= next_report:
+                        message(f"Android 正在安装应用，已等待 {int(now - started)} 秒。大型应用首次编译需要几分钟。")
+                        next_report = now + 5
+        finally:
+            if process.poll() is None:
+                process.terminate()
+                process.wait(timeout=5)
+        raise_if_stopped()
+        output = output.strip()
+        if "INSTALL_FAILED_INSUFFICIENT_STORAGE" in output:
+            raise RuntimeError("虚拟手机存储空间不足，请在 Android 设置中释放空间后重试。")
+        if "INSTALL_FAILED_NO_MATCHING_ABIS" in output:
+            raise RuntimeError("APK 与模拟器的处理器架构不匹配，请选择兼容的 APK。")
+        if "INSTALL_FAILED_VERSION_DOWNGRADE" in output:
+            raise RuntimeError("虚拟手机中已有更新的版本，可以直接打开应用。")
+        if process.returncode or "Success" not in output.splitlines():
             raise RuntimeError(output or "APK 安装失败。")
         return output
 
@@ -117,7 +165,9 @@ class AndroidEmulator:
         emulator = find_tool("emulator", self.sdk)
         return [line.strip() for line in run_command([emulator, "-list-avds"]).splitlines() if line.strip()]
 
-    async def start(self, avd, headless=False, graphics="auto"):
+    async def start(self, avd, headless=False, graphics="auto", message=None):
+        if message:
+            self.progress = message
         if not avd or avd not in await asyncio.to_thread(self.avds):
             raise ValueError("请先在 Android Device Manager 创建虚拟设备，再填写它的 AVD 名称。")
         if graphics not in GRAPHICS_MODES:
@@ -132,7 +182,7 @@ class AndroidEmulator:
         except GraphicsStartupError:
             if graphics == "swiftshader":
                 raise
-            print("显卡初始化失败，正在改用软件兼容模式重试…", flush=True)
+            self.progress("显卡初始化失败，正在改用软件兼容模式重试…")
             return await self._start_once(avd, headless, "swiftshader", memory, cores)
 
     async def _start_once(self, avd, headless, graphics, memory, cores):
@@ -140,10 +190,7 @@ class AndroidEmulator:
         command = [emulator, "-avd", avd, "-no-boot-anim", "-gpu", graphics,
                    "-memory", str(memory), "-cores", str(cores)]
         if self.serial:
-            match = re.fullmatch(r"emulator-(\d+)", self.serial)
-            if not match or not 5554 <= int(match[1]) <= 5584 or int(match[1]) % 2:
-                raise ValueError("启动端口需为 emulator-5554 至 emulator-5584 的偶数编号。")
-            command.extend(("-port", match[1]))
+            command.extend(("-port", str(emulator_port(self.serial))))
         if headless:
             command.extend(("-no-window", "-no-audio"))
         binary_dir = Path(emulator).resolve().parent
@@ -168,7 +215,7 @@ class AndroidEmulator:
             log_start = log.tell()
             process = external_popen(command, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
                                        creationflags=CREATE_NO_WINDOW, cwd=binary_dir, env=environment)
-        print(f"已启动虚拟设备 {avd}（图形：{graphics}，内存：{memory} MB，{cores} 核），正在等待 Android 开机...", flush=True)
+        self.progress(f"已启动虚拟设备 {avd}（图形：{graphics}，内存：{memory} MB，{cores} 核），正在等待 Android 开机…")
         try:
             return await self._wait_for_startup(avd, process, log_path, log_start)
         except BaseException:
@@ -181,44 +228,52 @@ class AndroidEmulator:
                     process.terminate()
             raise
 
+    async def wait_until_ready(self, avd, message):
+        self.progress = message
+        return await self._wait_for_startup(avd, None, None)
+
     async def _wait_for_startup(self, avd, process, log_path, log_start=0):
-        deadline = asyncio.get_running_loop().time() + 180
-        while asyncio.get_running_loop().time() < deadline:
+        started = time.monotonic()
+        next_report = started + 5
+        while time.monotonic() - started < 360:
             raise_if_stopped()
-            if process.poll() is not None:
+            if process is not None and process.poll() is not None:
                 with log_path.open("rb") as log:
                     log.seek(max(log_start, log_path.stat().st_size - 65536))
                     tail = log.read().decode("utf-8", errors="replace")
                 error = GraphicsStartupError if graphics_failure(tail) else RuntimeError
                 raise error(f"模拟器启动失败（{process.returncode}），日志：{log_path}")
-            if log_path.stat().st_size - log_start > 16 * 1024 * 1024:
+            if log_path is not None and log_path.stat().st_size - log_start > 16 * 1024 * 1024:
                 raise RuntimeError(f"模拟器启动日志异常增长，请查看：{log_path}")
+            phase = "正在连接虚拟手机"
             for serial, state in await asyncio.to_thread(self.devices):
-                if state != "device":
+                if state != "device" or self.serial and serial != self.serial:
                     continue
                 candidate = AndroidEmulator(self.sdk, serial)
                 try:
                     name = await asyncio.to_thread(candidate.command, "emu", "avd", "name")
                     if not name or name.splitlines()[0] != avd:
                         continue
+                    phase = "Android 正在开机，首次启动可能需要几分钟"
                     booted = await asyncio.to_thread(candidate.command, "shell", "getprop", "sys.boot_completed") == "1"
                 except RuntimeError:
                     continue
                 if booted:
                     self.serial = serial
                     return serial
-            await interruptible_sleep(2)
-        raise RuntimeError("模拟器未在 180 秒内开机，请检查虚拟化支持或查看模拟器窗口。")
+            now = time.monotonic()
+            if now >= next_report:
+                self.progress(f"{phase}（已等待 {int(now - started)} 秒）")
+                next_report = now + 5
+            await interruptible_sleep(1)
+        raise RuntimeError("虚拟手机 6 分钟内未能开机，请检查 Windows 虚拟化支持和磁盘空间，再尝试软件兼容模式。")
 
 
 class EmulatorLocation:
     """Reuse one authenticated console connection for the complete route."""
 
     def __init__(self, serial, token_path=None, clock=None):
-        match = re.fullmatch(r"emulator-(\d+)", serial)
-        if not match or not 5554 <= int(match[1]) <= 5584 or int(match[1]) % 2:
-            raise ValueError("设备编号必须是官方模拟器的 emulator-5554 等控制台编号。")
-        self.port = int(match[1])
+        self.port = emulator_port(serial)
         self.token_path = Path(token_path) if token_path else Path.home() / ".emulator_console_auth_token"
         self.reader = self.writer = None
         self.clock = clock or time.monotonic
@@ -243,6 +298,10 @@ class EmulatorLocation:
         self.writer.write((text + "\n").encode("ascii"))
         await self.writer.drain()
         return await self.response()
+
+    def check_connection(self):
+        if self.reader is None or self.reader.at_eof() or self.reader.exception():
+            raise RuntimeError("模拟器定位连接已断开，请重新启动虚拟手机。")
 
     async def __aenter__(self):
         try:

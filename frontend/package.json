@@ -1,7 +1,7 @@
 {
   "name": "realrun-desktop",
   "private": true,
-  "version": "1.4.3",
+  "version": "1.6.0",
   "type": "module",
   "scripts": {
     "build": "tsc -b && vite build",

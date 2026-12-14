@@ -9,6 +9,7 @@ on:
       - '**.py'
       - '*.geojson'
       - '*.spec'
+      - 'assets/**'
       - 'installer.iss'
       - 'build_windows.ps1'
       - 'frontend/**'
@@ -65,6 +66,8 @@ jobs:
           if (!(Test-Path "$bundle\iOSRealRun-worker.exe")) { throw "Worker missing" }
           & "$bundle\iOSRealRun-worker.exe" --help
           if ($LASTEXITCODE -ne 0) { throw "Packaged worker smoke test failed" }
+          node frontend/scripts/verify-setup.mjs $bundle ios
+          if ($LASTEXITCODE -ne 0) { throw "Packaged first-run test failed" }
           $report = Join-Path $PWD "$installer\desktop-diagnostics.json"
           $application = Start-Process -FilePath "$bundle\iOSRealRun.exe" -ArgumentList @('--diagnose','--report-file',('"'+$report+'"')) -WindowStyle Hidden -Wait -PassThru
           if ($application.ExitCode -ne 0) { throw "Desktop dependency check failed" }

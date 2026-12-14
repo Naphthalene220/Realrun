@@ -24,7 +24,7 @@ APP_DIR = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False)
 STOP_FLAG = Path(tempfile.gettempdir()) / "ios-realrun-stop.flag"
 LOG_FILE = Path(tempfile.gettempdir()) / "ios-realrun-gui.log"
 
-WINDOW_TITLE = "iOS RealRun · Device Console"
+WINDOW_TITLE = "RealRun · 定位工作台"
 SW_RESTORE = 9
 ERROR_ALREADY_EXISTS = 183
 
@@ -82,7 +82,7 @@ def activate_existing_instance() -> bool:
     """
     if _user32 is None:
         return False
-    hwnd = _user32.FindWindowW(None, WINDOW_TITLE)
+    hwnd = _user32.FindWindowW(None, WINDOW_TITLE) or _user32.FindWindowW(None, "iOS RealRun · Device Console")
     if not hwnd:
         return False
     _user32.ShowWindow(hwnd, SW_RESTORE)
@@ -147,7 +147,7 @@ class RunnerApp:
     def build_ui(self):
         header = ttk.Frame(self.root)
         header.pack(fill="x", padx=28, pady=(24, 12))
-        ttk.Label(header, text="iOS RealRun", style="Title.TLabel").pack(side="left")
+        ttk.Label(header, text="RealRun", style="Title.TLabel").pack(side="left")
         self.update_button = ttk.Button(header, text="检查更新", command=self.check_update)
         self.update_button.pack(side="right")
         ttk.Label(header, text=f"v{APP_VERSION}", style="Muted.TLabel").pack(side="right", padx=12)

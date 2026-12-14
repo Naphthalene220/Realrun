@@ -2,7 +2,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from android_emulator import EmulatorLocation
 from fixed_location import hold_point, validate_point, write_point
@@ -10,6 +10,19 @@ from session_control import RunStopped
 
 
 class FixedLocationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_idle_android_disconnect_is_visible_without_waiting_for_the_next_click(self):
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "target.json"
+            write_point(target, {"latitude": 1, "longitude": 2, "revision": 1})
+            location = EmulatorLocation("emulator-5554")
+            location.command = AsyncMock()
+            location.reader = Mock(exception=Mock(return_value=None))
+            location.reader.at_eof.side_effect = [False, True]
+            with patch("fixed_location.interruptible_sleep", new_callable=AsyncMock):
+                with self.assertRaisesRegex(RuntimeError, "断开"):
+                    await hold_point(location.set, target, check_connection=location.check_connection)
+            location.command.assert_awaited_once()
+
     async def test_static_session_applies_the_latest_revision_without_repeating_fixes(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "target.json"

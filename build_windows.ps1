@@ -39,6 +39,12 @@ try {
     $cleanArguments = if ($Clean) { @("--clean") } else { @() }
     & $python -m PyInstaller @cleanArguments --noconfirm --distpath $distDir --workpath $workDir iOSRealRun.spec
     if ($LASTEXITCODE -ne 0) { throw "PyInstaller build failed (exit $LASTEXITCODE)." }
+    & (Join-Path $bundleDir 'iOSRealRun-worker.exe') --diagnose-runtime
+    if ($LASTEXITCODE -ne 0) { throw "Bundled device runtime or route data is incomplete." }
+    $unexpected = Get-ChildItem -LiteralPath $bundleDir -File -Recurse | Where-Object {
+        $_.Extension -eq '.apk' -or $_.Name -in @('adb.exe','emulator.exe','scrcpy.exe','settings.json','places.json')
+    }
+    if ($unexpected) { throw "Unexpected Android payload or personal settings in the application bundle." }
 
     $iscc = Get-Command ISCC.exe -ErrorAction SilentlyContinue
     $isccPath = if ($iscc) { $iscc.Source } else { $null }

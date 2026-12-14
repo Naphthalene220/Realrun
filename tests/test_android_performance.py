@@ -1,3 +1,5 @@
+from pathlib import Path
+import tempfile
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -5,9 +7,33 @@ from android_emulator import AndroidEmulator, GraphicsStartupError
 from android_performance import graphics_failure, launch_resources, optimize_display
 from android_workspace import restart_device
 from session_control import RunStopped
+import android_performance
 
 
 class PerformanceTests(unittest.TestCase):
+    def test_new_avd_scales_renderer_before_the_first_boot(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "config.ini"
+            path.write_text("hw.lcd.width = 1080\nhw.lcd.height=2340\nhw.lcd.density = 440\nhw.keyboard=yes\n")
+            self.assertTrue(android_performance.prepare_new_display(path))
+            text = path.read_text()
+            self.assertIn("hw.lcd.width = 720", text)
+            self.assertIn("hw.lcd.height=1560", text)
+            self.assertIn("hw.lcd.density = 293", text)
+            self.assertIn("hw.keyboard=yes", text)
+            self.assertFalse(android_performance.prepare_new_display(path))
+            self.assertEqual(path.read_text(), text)
+
+    def test_partial_or_unexpected_device_config_is_left_intact(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "config.ini"
+            self.assertFalse(android_performance.prepare_new_display(path))
+            for text in ("hw.lcd.width=1080\n", "hw.lcd.width=0\nhw.lcd.height=2300\nhw.lcd.density=440\n",
+                         "hw.lcd.width=1080\nhw.lcd.width=1080\nhw.lcd.height=2340\nhw.lcd.density=440\n"):
+                path.write_text(text)
+                self.assertFalse(android_performance.prepare_new_display(path))
+                self.assertEqual(path.read_text(), text)
+
     def test_resources_adapt_to_available_host_memory_and_cores(self):
         for total, free, cpus, expected in (
             (32768, 10000, 14, (4096, 4)), (16384, 4500, 8, (3072, 4)),
@@ -51,7 +77,7 @@ class PerformanceTests(unittest.TestCase):
     def test_restart_never_kills_an_unselected_avd(self):
         device = Mock()
         device.command.return_value = "Unrelated_Device\nOK"
-        with patch("android_workspace.ensure_device", return_value=device):
+        with patch("android_workspace._selected_device", return_value=(device, "Selected_Device")):
             with self.assertRaisesRegex(RuntimeError, "不一致"):
                 restart_device({"avd": "Selected_Device", "serial": ""})
         self.assertEqual(device.command.call_count, 1)
@@ -59,7 +85,7 @@ class PerformanceTests(unittest.TestCase):
     def test_cancellation_before_shutdown_does_not_restart_device(self):
         device = Mock()
         device.command.return_value = "Selected_Device\nOK"
-        with patch("android_workspace.ensure_device", return_value=device), patch(
+        with patch("android_workspace._selected_device", return_value=(device, "Selected_Device")), patch(
             "android_workspace.raise_if_stopped", side_effect=RunStopped()
         ):
             with self.assertRaises(RunStopped):

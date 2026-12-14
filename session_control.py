@@ -4,6 +4,7 @@ from pathlib import Path
 
 
 STOP_FILE_ENV = "IOSREALRUN_STOP_FILE"
+PAUSE_FILE_ENV = "IOSREALRUN_PAUSE_FILE"
 
 
 class RunStopped(Exception):
@@ -12,6 +13,11 @@ class RunStopped(Exception):
 
 def stop_requested():
     path = os.environ.get(STOP_FILE_ENV)
+    return bool(path and Path(path).exists())
+
+
+def pause_requested():
+    path = os.environ.get(PAUSE_FILE_ENV)
     return bool(path and Path(path).exists())
 
 

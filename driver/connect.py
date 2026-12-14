@@ -29,6 +29,7 @@ async def get_usbmux_lockdownclient() -> LockdownClient:
     lockdown = await _connect_with_retry()
     deadline = time.monotonic() + DEVICE_WAIT_SECONDS
     while lockdown.all_values.get("PasswordProtected"):
+        await lockdown.close()
         if time.monotonic() >= deadline:
             raise RuntimeError("设备处于锁定状态：请解锁设备后重新开始。")
         print("设备已锁定，等待解锁...", flush=True)

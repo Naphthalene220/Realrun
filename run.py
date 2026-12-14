@@ -13,7 +13,7 @@ from contextlib import asynccontextmanager
 
 from geopy.distance import geodesic
 
-from session_control import RunStopped, stop_requested
+from session_control import RunStopped, interruptible_sleep, pause_requested, raise_if_stopped, stop_requested
 from telemetry import TrackingLocation, distance_metres, emit
 from util.route import FixedRoute
 
@@ -58,7 +58,9 @@ class PaceModel:
         self.fatigue = max(0.0, float(fatiguePercent)) / 100.0
         self.lap_sigma = max(0.0, float(lapPercent)) / 100.0
         self.fatigue_window = float(duration_seconds) if duration_seconds else 3600.0
-        self.target_distance = max(1.0, float(targetDistance))
+        self.time_limit = float(duration_seconds) if duration_seconds else math.inf
+        target = float(targetDistance)
+        self.target_distance = math.inf if target == 0 and duration_seconds else max(1.0, target)
         self.min_speed = self.base_speed * 0.5
 
         # cvPercent 是期望的总变速系数，圈速偏移占掉一部分方差，其余交给相关噪声
@@ -84,7 +86,9 @@ class PaceModel:
         self.lap_offset = random.gauss(0.0, self.lap_sigma) if self.lap_sigma else 0.0
 
     def speed(self) -> float:
-        progress = min(1.0, self.distance / self.target_distance)
+        progress = (self.distance / self.target_distance if math.isfinite(self.target_distance)
+                    else self.elapsed / self.fatigue_window)
+        progress = min(1.0, progress)
         drift = 1.0 - self.fatigue * progress ** 1.6
         factor = 1.0 + self.offset + self.lap_offset
         return max(self.min_speed, self.base_speed * factor * drift * self.turn_factor * self.event_factor)
@@ -142,12 +146,17 @@ class PaceModel:
         variance = max(0.0, self._sum_sq / self._weight - mean * mean)
         return math.sqrt(variance) / mean * 100.0
 
+    def distance_label(self):
+        if not math.isfinite(self.target_distance):
+            return "仅按时长"
+        return f"{self.target_distance / 1000:g} km"
+
     def describe(self) -> str:
-        pace = 1000.0 / self.base_speed / 60.0
+        minutes, seconds = divmod(math.floor(1000.0 / self.base_speed + .5), 60)
         return (
-            f"基准 {self.base_speed:.2f} m/s（{int(pace)}:{int(pace % 1 * 60):02d}/km），"
+            f"基准 {self.base_speed:.2f} m/s（{minutes}:{seconds:02d}/km），"
             f"CV {self.cv * 100:.1f}%，相关时间 {self.tau:.0f}s，"
-            f"目标 {self.target_distance / 1000:.1f}km，疲劳减速 {self.fatigue * 100:.1f}%"
+            f"目标 {self.distance_label()}，疲劳减速 {self.fatigue * 100:.1f}%"
         )
 
 
@@ -329,7 +338,7 @@ class MetricRoute:
         return 1.0 - .18 * math.acos(cosine) / math.pi * (1.0 - distance_to_turn / lookahead)
 
 
-async def run1(loc_sim, loc: list, model, dt=DT, *, clock=None, sleep=None):
+async def run1(loc_sim, loc: list, model, dt=DT, *, clock=None, sleep=None, pause=None):
     """Advance by real elapsed time; slow device calls do not slow the route clock."""
     clock, sleep = clock or time.monotonic, sleep or asyncio.sleep
     if not isinstance(loc, FixedRoute):
@@ -343,14 +352,19 @@ async def run1(loc_sim, loc: list, model, dt=DT, *, clock=None, sleep=None):
         now = clock()
         await loc_sim.set(*path.sample(progress))
         model._last_sample_time = now
-    while not model.reached_target():
+    while not model.reached_target() and model.elapsed < model.time_limit:
         if stop_requested():
             raise RunStopped()
-        await sleep(max(0.0, model._last_sample_time + dt - clock()))
+        remaining_time = model.time_limit - model.elapsed
+        await sleep(max(0.0, model._last_sample_time + min(dt, remaining_time) - clock()))
         if stop_requested():
             raise RunStopped()
+        if pause and pause_requested():
+            await pause()
+            model._last_sample_time = clock()
+            continue
         now = clock()
-        delta = now - model._last_sample_time
+        delta = min(remaining_time, now - model._last_sample_time)
         if delta <= 0:
             continue
         previous_distance = model.distance
@@ -377,23 +391,45 @@ async def follow_route(loc_sim, loc, speed, duration_seconds=None, variation=Non
     emit("run_state", state="running")
     print(f"速度波动：{model.describe()}", flush=True)
 
+    # Schedule the last (possibly fractional) sample on the route clock. Use a
+    # separate deadline only to bound an unresponsive provider's acknowledgement.
+    grace = min(2.0, max(.35, (duration_seconds or 0) * .1))
+    limit = asyncio.timeout(duration_seconds + grace if duration_seconds else None)
+
+    async def pause():
+        # Keep the current GPS connection open, but don't spend the route's
+        # time budget or integrate the wall-clock gap into the next fix.
+        loop = asyncio.get_running_loop()
+        limit.reschedule(None)
+        await loc_sim.hold()
+        emit("run_state", state="paused")
+        while pause_requested():
+            await interruptible_sleep(.1)
+        raise_if_stopped()
+        await loc_sim.resume()
+        if duration_seconds:
+            limit.reschedule(loop.time() + model.time_limit - model.elapsed + grace)
+        emit("run_state", state="running")
+
     async def loop():
         while True:
-            await run1(loc_sim, loc, model, dt=DT)
+            await run1(loc_sim, loc, model, dt=DT, pause=pause)
             if model.reached_target():
-                print(f"已达到目标里程 {model.target_distance / 1000:.1f} km", flush=True)
-                return
+                print(f"已达到目标里程 {model.distance_label()}", flush=True)
+                return "completed"
+            if model.elapsed >= model.time_limit:
+                print("已达到设定时长，正在停止路线推送...", flush=True)
+                return "duration"
             print(
-                f"跑完一圈了（{model.distance / 1000:.2f}/{model.target_distance / 1000:.1f} km，"
+                f"跑完一圈了（{model.distance / 1000:.2f} km / {model.distance_label()}，"
                 f"当前均值 {model.mean_speed():.2f} m/s，实测 CV {model.realized_cv():.1f}%）",
                 flush=True,
             )
 
-    limit = asyncio.timeout(duration_seconds)
-    reason = "completed"
+    reason = "error"
     try:
         async with limit:
-            await loop()
+            reason = await loop()
     except RunStopped:
         reason = "stopped"
         print("收到停止请求，正在停止路线推送...", flush=True)

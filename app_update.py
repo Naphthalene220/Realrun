@@ -3,10 +3,7 @@
 import hashlib
 import hmac
 import json
-import os
 import re
-import tempfile
-import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -15,6 +12,7 @@ from pathlib import Path
 
 from app_info import APP_VERSION, GITHUB_REPOSITORY
 from app_settings import data_dir
+from desktop_tools import download_file
 
 
 ASSET_NAME = "iOS-RealRun-Setup.exe"
@@ -54,7 +52,10 @@ def parse_release(release, current_version=APP_VERSION):
     if version_tuple(tag) <= version_tuple(current_version):
         return None
     expected_url = f"https://github.com/{GITHUB_REPOSITORY}/releases/download/{tag}/{ASSET_NAME}"
-    for asset in release.get("assets", []):
+    assets = release.get("assets")
+    if not isinstance(assets, list):
+        raise UpdateError("GitHub 发布文件列表无效。")
+    for asset in assets:
         if not isinstance(asset, dict) or asset.get("name") != ASSET_NAME or asset.get("state") != "uploaded":
             continue
         size = asset.get("size")
@@ -67,12 +68,6 @@ def parse_release(release, current_version=APP_VERSION):
             raise UpdateError("安装包链接不属于本项目的 GitHub Release。")
         return Update(tag.removeprefix("v"), expected_url, size, digest[7:].lower())
     raise UpdateError("新版本尚未提供可用的 Windows 安装包，请稍后重试。")
-
-
-class ReleaseRedirects(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        validate_download_url(newurl)
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
 def validate_download_url(url):
@@ -100,6 +95,18 @@ def latest_update(current_version=APP_VERSION):
         raise UpdateError("无法连接 GitHub，请检查网络后重试。") from error
 
 
+def verify_installer(path, update):
+    try:
+        if path.stat().st_size == update.size:
+            with path.open("rb") as source:
+                digest = hashlib.file_digest(source, "sha256").hexdigest()
+            if hmac.compare_digest(digest, update.sha256):
+                return
+    except OSError as error:
+        raise UpdateError("无法读取安装包，请重新下载。") from error
+    raise UpdateError("安装包校验失败，请重新下载。")
+
+
 def download_update(update, directory=None, progress=None):
     validate_download_url(update.url)
     version_tuple(update.version)
@@ -108,32 +115,18 @@ def download_update(update, directory=None, progress=None):
     target_dir = Path(directory) if directory else data_dir() / "updates"
     target_dir.mkdir(parents=True, exist_ok=True)
     target = target_dir / f"iOS-RealRun-{update.version}-Setup.exe"
-    fd, temporary = tempfile.mkstemp(prefix="download-", suffix=".part", dir=target_dir)
-    downloaded = 0
-    digest = hashlib.sha256()
-    last_progress = 0.0
-    opener = urllib.request.build_opener(ReleaseRedirects())
-    request = urllib.request.Request(update.url, headers={"User-Agent": f"iOSRealRun/{APP_VERSION}"})
+    if target.is_file():
+        try:
+            verify_installer(target, update)
+        except UpdateError:
+            pass
+        else:
+            if progress:
+                progress(update.size, update.size)
+            return target
     try:
-        with os.fdopen(fd, "wb") as output:
-            with opener.open(request, timeout=30) as response:
-                validate_download_url(response.geturl())
-                while chunk := response.read(256 * 1024):
-                    downloaded += len(chunk)
-                    if downloaded > update.size:
-                        raise UpdateError("下载内容超过安装包声明的大小。")
-                    output.write(chunk)
-                    digest.update(chunk)
-                    if progress and time.monotonic() - last_progress > 0.5:
-                        progress(downloaded, update.size)
-                        last_progress = time.monotonic()
-        if downloaded != update.size or not hmac.compare_digest(digest.hexdigest(), update.sha256):
-            raise UpdateError("安装包校验失败，请重新下载。")
-        os.replace(temporary, target)
-        if progress:
-            progress(downloaded, update.size)
-        return target
-    except (OSError, urllib.error.URLError) as error:
-        raise UpdateError("安装包下载失败，请检查网络后重试。") from error
-    finally:
-        Path(temporary).unlink(missing_ok=True)
+        return download_file(update.url, target, validate_download_url, progress, update.sha256, update.size)
+    except UpdateError:
+        raise
+    except (OSError, RuntimeError, ValueError) as error:
+        raise UpdateError(f"安装包下载失败。{error}") from error

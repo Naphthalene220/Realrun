@@ -30,6 +30,19 @@ class TrackingLocation:
         self.distance = 0.0
         self.sequence = 0
 
+    async def hold(self):
+        # A repeated fix tells Android to report zero speed. It adds no
+        # route point and leaves iOS at the same coordinate.
+        if self.previous is not None:
+            await self.provider.set(*self.previous)
+
+    async def resume(self):
+        if self.previous is not None:
+            await self.hold()
+            now = self.clock()
+            self.started += now - self.previous_time
+            self.previous_time = now
+
     async def set(self, latitude, longitude):
         if not all(math.isfinite(value) for value in (latitude, longitude)) or not (-90 <= latitude <= 90 and -180 <= longitude <= 180):
             raise ValueError("定位坐标无效。")
