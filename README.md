@@ -1,5 +1,11 @@
 # RealRun CLI
 
+# 开发进度
+- ios端可以正常使用，但是无法模拟海拔、陀螺仪等数据。其中海拔显示为0，海拔精度显示-1（无效）。（使用[ios-attitude](https://github.com/Naphthalene220/ios-attitude)实验获得）
+- android模拟器可以在本机模拟海拔、陀螺仪、加速度，在模拟器内部Keep运动软件中可以正常使用，但是在zdty中无法正常显示地图，提示GPS信号弱，无法正常模拟。
+
+# 简介
+
 RealRun 是一个用 Python 编写的路线回放工具，支持通过 USB 连接 iPhone、控制 Android Studio 模拟器，也可以离线生成运动数据并导出 CSV。
 
 | 运行模式 | 用途 |
@@ -99,6 +105,17 @@ python main.py --dry-run --route ZJGWestTrack.geojson --seconds 60 --csv run.csv
 ```
 
 `--csv` 只创建新文件，重复运行时请更换文件名。使用 `python main.py --help` 查看全部选项。
+
+### 固定海拔
+
+使用 `--altitude` 指定本次回放的恒定海拔（米），可设为零或负数。该选项覆盖路线高程、海拔波动和逐圈海拔偏移，保留水平轨迹变化。省略时沿用原有配置。
+
+```bash
+python main.py --dry-run --altitude 4.5 --seconds 30 --live
+python main.py --backend android --altitude 4.5 --seconds 30
+```
+
+程序固定的是本地模型和发往模拟器的 GPS 海拔值。第三方应用可能自行换算或使用其他高度来源。当前 iOS 真机接口不支持此选项。
 
 ## iOS 真机
 

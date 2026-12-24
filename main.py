@@ -39,6 +39,8 @@ async def main():
     duration.add_argument("-m", "--minutes", type=int, help="最长运行分钟数")
     duration.add_argument("--seconds", type=int, help="最长运行秒数")
     parser.add_argument("--route", type=Path, help="覆盖配置中的路线")
+    parser.add_argument("--altitude", type=float, metavar="METRES",
+                        help="固定全程海拔（米），仅支持离线和 Android 模拟器")
     parser.add_argument("--csv", type=Path, help="保存本地模拟数据，文件必须不存在")
     args = parser.parse_args()
     android = args.backend == "android"
@@ -49,8 +51,14 @@ async def main():
     if android and args.clear:
         parser.error("--clear 仅适用于 iOS，模拟器回放结束后停在最后一点")
     if (args.check or args.clear or management) and any(
-            (args.route, args.csv, args.seconds is not None, args.minutes is not None, args.live is not None, sensor_flags)):
+            (args.route, args.csv, args.altitude is not None, args.seconds is not None,
+             args.minutes is not None, args.live is not None, sensor_flags)):
         parser.error("设备管理与路线回放参数不能混用")
+    if args.altitude is not None:
+        if not math.isfinite(args.altitude):
+            parser.error("--altitude 必须是有限数值（米）")
+        if not android and not args.dry_run:
+            parser.error("当前 iOS 真机接口只能发送经纬度，无法固定海拔。可用 --dry-run 离线预览。")
     if (args.gyro or args.accel) and args.dry_run:
         parser.error("--dry-run 只在本地计算运动数据，不能使用 --gyro 或 --accel 发送")
     if android and not args.dry_run:
@@ -79,7 +87,7 @@ async def main():
         parser.error("速度必须是正的有限值")
     route = load_route(args.route or Path(config.routeConfig))
     with (args.csv.open("x", newline="", encoding="utf-8") if args.csv else nullcontext()) as stream:
-        motion = Motion(stream, speed, **getattr(config, "motion", {}))
+        motion = Motion(stream, speed, fixed_altitude=args.altitude, **getattr(config, "motion", {}))
         motion.live = bool(args.live)
         options = (route, speed, seconds or None, variation, motion)
         if args.dry_run:

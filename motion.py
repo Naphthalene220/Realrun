@@ -5,8 +5,9 @@ import math
 
 
 class Motion:
-    def __init__(self, stream, speed, altitude=10, amplitude=1.5, cadence=170):
+    def __init__(self, stream, speed, altitude=10, amplitude=1.5, cadence=170, *, fixed_altitude=None):
         self.base_speed = speed
+        self.fixed_altitude = fixed_altitude
         self.altitude, self.amplitude, self.cadence = map(float, (altitude, amplitude, cadence))
         if (not all(map(math.isfinite, (self.altitude, self.amplitude, self.cadence)))
                 or self.amplitude < 0 or self.cadence <= 0):
@@ -28,6 +29,8 @@ class Motion:
         self.next_report = 0
 
     def elevation(self, path, pos):
+        if self.fixed_altitude is not None:
+            return self.fixed_altitude
         if path.heights[0] is None:
             return self.altitude + self.amplitude * math.sin(math.tau * pos / path.length)
         i, f = path.segment(pos)

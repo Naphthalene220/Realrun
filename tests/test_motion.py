@@ -22,6 +22,27 @@ def rows(stream):
 
 
 class MotionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_fixed_altitude_overrides_profile_and_lap_offsets(self):
+        route = load_route(Path(__file__).resolve().parents[1] / "ZJGWestTrack.geojson")
+        for height in (0.0, -2.5, 4.5):
+            device = AsyncMock()
+            stream = io.StringIO()
+            motion = Motion(stream, 3, fixed_altitude=height)
+            await follow_route(device, route, 3, 1, motion=motion, offline=True, with_altitude=True)
+            self.assertEqual({call.args[2] for call in device.set.await_args_list}, {height})
+            self.assertEqual({(r["altitude_m"], r["grade_pct"], r["ascent_m"]) for r in rows(stream)},
+                             {(height, 0, 0)})
+
+    async def test_unsupported_altitude_rejected_before_device_access(self):
+        for flags in (["--altitude", "4"], ["--dry-run", "--altitude", "nan"],
+                      ["--backend", "android", "--check", "--altitude", "0"]):
+            with patch("sys.argv", ["main.py", *flags]), patch("sys.stderr", io.StringIO()), \
+                    patch("main.run_ios") as ios, patch("android_emulator.AndroidEmulator") as android:
+                with self.assertRaises(SystemExit):
+                    await main()
+                ios.assert_not_called()
+                android.assert_not_called()
+
     async def test_offline_cli_never_contacts_device_or_overwrites_recording(self):
         with tempfile.TemporaryDirectory() as folder:
             output = Path(folder) / "run.csv"
