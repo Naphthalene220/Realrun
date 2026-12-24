@@ -2,99 +2,12 @@ import asyncio
 import os
 from pathlib import Path
 import tempfile
-import threading
 import time
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
-from app_settings import load_settings
-from desktop_service import DesktopService
-from run import build_pace_model, follow_route
+from run import follow_route
 from util.route import FixedRoute
-from worker import apply_profile
-
-
-class RunSettingsTests(unittest.TestCase):
-    def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temp.cleanup)
-        self.service = DesktopService(self.temp.name, headless=True)
-        self.addCleanup(self.service.close)
-        self.service.settings["backend"] = "ios"
-
-    def test_distance_is_visible_and_forwarded_to_both_workers(self):
-        self.assertEqual(self.service.snapshot()["settings"].get("distance_km"), "4")
-        for backend in ("ios", "android"):
-            with self.subTest(backend=backend):
-                self.service.save_preferences({"backend": backend, "distance_km": "0.4", "minutes": "0"})
-                self.assertEqual(load_settings(self.service.settings_path)["distance_km"], "0.4")
-                device = Mock(adb="SDK/platform-tools/adb.exe", serial="emulator-5554")
-                with patch.object(self.service, "_device", return_value=device), \
-                     patch.object(self.service, "_worker") as worker:
-                    self.service._perform("run", {})
-                args = worker.call_args.args[0]
-                self.assertEqual(args[args.index("--distance-km") + 1], "0.4")
-
-    def test_time_only_has_no_hidden_distance_cap_and_cli_keeps_config(self):
-        config = {"targetDistance": 5000, "profile": "steady"}
-        self.assertEqual(apply_profile(config, None)["targetDistance"], 5000)
-        variation = apply_profile(config, "constant", distance_km=0)
-        model = build_pace_model(5, duration_seconds=3600, variation=variation)
-        model.step(dt=1200)
-        self.assertFalse(model.reached_target())
-        self.assertNotIn("inf", model.describe())
-        self.assertEqual(apply_profile(config, "steady", distance_km=.4)["targetDistance"], 400)
-
-    def test_at_least_one_valid_limit_is_required(self):
-        for distance, minutes in (("0", "0"), ("-1", "1"), ("inf", "1"), ("nan", "1"), ("", "2")):
-            with self.subTest(distance=distance), self.assertRaises(ValueError):
-                self.service.save_preferences({"distance_km": distance, "minutes": minutes})
-        self.service.save_preferences({"distance_km": "0", "minutes": "30"})
-        self.assertEqual(self.service.settings["distance_km"], "0")
-
-    def test_unrelated_settings_survive_a_bad_run_value_after_upgrade(self):
-        self.service.settings_path.write_text(
-            '{"backend":"android","sdk":"D:/Sdk","profile":"constant","speed":"nan","login_tyys":"saved"}',
-            encoding="utf-8")
-        settings = load_settings(self.service.settings_path)
-        self.assertEqual(settings["sdk"], "D:/Sdk")
-        self.assertEqual(settings["login_tyys"], "saved")
-        self.assertEqual(round(1000 / float(settings["speed"])), 300)
-
-    def test_pause_and_resume_only_control_the_current_route_job(self):
-        ready = threading.Event()
-        released = threading.Event()
-        flags = []
-
-        def run_job(*_):
-            flags.append(os.environ.get("IOSREALRUN_PAUSE_FILE"))
-            self.service._consume_event({"type": "run_state", "state": "running"})
-            ready.set()
-            released.wait(3)
-
-        with self.assertRaises(ValueError):
-            self.service.dispatch("pause")
-        with patch.object(self.service, "_perform", side_effect=run_job):
-            self.service.dispatch("run")
-            try:
-                self.assertTrue(ready.wait(1))
-                self.assertTrue(flags[0])
-                marker = Path(flags[0])
-                self.service.dispatch("pause")
-                self.assertTrue(marker.exists())
-                self.service._consume_event({"type": "run_state", "state": "paused"})
-                self.assertEqual(self.service.snapshot()["run"]["status"], "paused")
-                self.service.dispatch("resume")
-                self.assertFalse(marker.exists())
-                self.service._consume_event({"type": "run_state", "state": "running"})
-                self.service.dispatch("pause")
-                self.service.stop()
-                with self.assertRaises(ValueError):
-                    self.service.dispatch("resume")
-            finally:
-                released.set()
-                self.service.thread.join(3)
-        self.assertFalse(marker.exists())
 
 
 class RunTimingTests(unittest.IsolatedAsyncioTestCase):

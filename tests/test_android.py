@@ -1,129 +1,163 @@
 import asyncio
-import tempfile
+import io
 import unittest
-import os
-from pathlib import Path
+from contextlib import redirect_stderr
 from unittest.mock import AsyncMock, Mock, patch
 
 from android_emulator import AndroidEmulator, EmulatorLocation
-from session_control import RunStopped
+from main import main
+from motion import Motion
+from run import follow_route
+from util.route import FixedRoute
 
 
-class DevicesTests(unittest.TestCase):
-    def test_multiple_emulators_require_explicit_selection(self):
-        with patch("android_emulator.find_tool", return_value="adb"), patch("android_emulator.run_command", return_value="List of devices attached\nemulator-5554\tdevice\nemulator-5556\tdevice\nphysical-phone\tdevice"):
+class AndroidTests(unittest.IsolatedAsyncioTestCase):
+    def test_ignore_usb_and_require_selection(self):
+        with patch("android_emulator.tool", return_value="adb"), patch("android_emulator.command") as cmd:
             device = AndroidEmulator()
-            with self.assertRaisesRegex(RuntimeError, "多个"):
+            cmd.return_value = "List of devices attached\nphone123 device\nemulator-5554 offline"
+            self.assertFalse(device.select())
+            cmd.return_value = "emulator-5554 device\nemulator-5556 device"
+            with self.assertRaisesRegex(RuntimeError, "多台"):
                 device.select()
-            self.assertEqual(AndroidEmulator(serial="emulator-5556").select(), "emulator-5556")
-
-    def test_physical_android_phones_are_not_selected(self):
-        with patch("android_emulator.find_tool", return_value="adb"), patch("android_emulator.run_command", return_value="List of devices attached\nphysical-phone\tdevice\nemulator-5554\toffline"):
-            with self.assertRaisesRegex(RuntimeError, "未检测到"):
-                AndroidEmulator().select()
-
-
-class ConsoleTests(unittest.IsolatedAsyncioTestCase):
-    async def asyncSetUp(self):
-        self.temp = tempfile.TemporaryDirectory()
-        self.token = Path(self.temp.name) / "token"
-        self.token.write_text("test-token", encoding="utf-8")
-        self.commands = []
-        self.fail_geo = False
-        self.finished = asyncio.Event()
-        for port in range(5554, 5585, 2):
-            try:
-                self.server = await asyncio.start_server(self.handle_client, "127.0.0.1", port)
-                self.serial = f"emulator-{port}"
-                break
-            except OSError:
-                continue
-        else:
-            self.skipTest("No free emulator console port for protocol fixture")
-
-    async def asyncTearDown(self):
-        if hasattr(self, "server"):
-            self.server.close()
-            await self.server.wait_closed()
-        self.temp.cleanup()
-
-    async def handle_client(self, reader, writer):
-        try:
-            writer.write(b"Android Console: Authentication required\r\nOK\r\n")
-            await writer.drain()
-            while line := await reader.readline():
-                command = line.decode().strip()
-                self.commands.append(command)
-                if command.startswith("geo") and self.fail_geo:
-                    writer.write(b"KO: bad fix\r\n")
-                else:
-                    writer.write(b"OK\r\n")
-                await writer.drain()
-        finally:
-            writer.close()
-            await writer.wait_closed()
-            self.finished.set()
-
-    async def test_authenticated_connection_sends_longitude_first_and_closes(self):
-        async with EmulatorLocation(self.serial, self.token) as loc:
-            await loc.set(30.3, 120.1)
-            await loc.set(30.4, 120.2)
-        await asyncio.wait_for(self.finished.wait(), 2)
-        self.assertEqual(self.commands[0], "auth test-token")
-        self.assertTrue(self.commands[1].startswith("geo fix 120.10000000 30.30000000 0 8 "))
-        self.assertTrue(self.commands[2].startswith("geo fix 120.20000000 30.40000000 0 8 "))
-
-    async def test_reported_velocity_uses_knots(self):
-        clock = Mock(side_effect=[100.0, 101.0])
-        async with EmulatorLocation(self.serial, self.token, clock=clock) as loc:
-            await loc.set(0, 0)
-            await loc.set(0, 0.0000089932)  # Approximately one metre in one second.
-        await asyncio.wait_for(self.finished.wait(), 2)
-        self.assertEqual(float(self.commands[1].split()[-1]), 0)
-        self.assertAlmostEqual(float(self.commands[2].split()[-1]), 1.94384, places=4)
-
-    async def test_console_failure_propagates(self):
-        self.fail_geo = True
-        async with EmulatorLocation(self.serial, self.token) as loc:
-            with self.assertRaisesRegex(RuntimeError, "bad fix"):
-                await loc.set(30, 120)
-        await asyncio.wait_for(self.finished.wait(), 2)
-
-    async def test_invalid_coordinates_are_not_sent(self):
-        async with EmulatorLocation(self.serial, self.token) as loc:
             with self.assertRaises(ValueError):
-                await loc.set(float("nan"), 120)
-        await asyncio.wait_for(self.finished.wait(), 2)
-        self.assertEqual(self.commands, ["auth test-token"])
+                AndroidEmulator(serial="phone123")
+            device = AndroidEmulator(serial="emulator-5556")
+            self.assertTrue(device.select())
+            self.assertEqual(device.serial, "emulator-5556")
 
-    async def test_stopping_reports_zero_velocity_at_the_last_coordinate(self):
-        clock = Mock(side_effect=[100.0, 101.0, 102.0])
-        async with EmulatorLocation(self.serial, self.token, clock=clock) as loc:
-            await loc.set(0, 0)
-            await loc.set(0, .0000089932)
-            await loc.stop()
-        await asyncio.wait_for(self.finished.wait(), 2)
-        self.assertEqual(self.commands[-1].split()[2:4], self.commands[-2].split()[2:4])
-        self.assertEqual(float(self.commands[-1].split()[-1]), 0)
+    def test_pick_named_avd(self):
+        with patch("android_emulator.tool", return_value="adb"), patch("android_emulator.command") as cmd:
+            cmd.side_effect = ["emulator-5554 device\nemulator-5556 device", "Other\nOK", "Pixel\nOK"]
+            device = AndroidEmulator(avd="Pixel")
+            self.assertTrue(device.select())
+            self.assertEqual(device.serial, "emulator-5556")
 
+    async def test_ios_default_and_invalid_mixed_options(self):
+        with patch("sys.argv", ["main.py", "--check"]), patch("main.check_device") as check:
+            await main()
+            check.assert_awaited_once()
+        for flags in (["--gyro"], ["--accel"], ["--backend", "android", "--accel", "--dry-run"], ["--start"], ["--backend", "android", "--clear"],
+                      ["--backend", "android", "--stop", "--seconds", "1"]):
+            with patch("sys.argv", ["main.py", *flags]), redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit):
+                    await main()
 
-class StartupTests(unittest.IsolatedAsyncioTestCase):
-    async def test_cancelled_start_cleans_up_its_process_and_supplies_runtime_paths(self):
-        with tempfile.TemporaryDirectory() as directory:
-            binary = Path(directory) / "sdk" / "emulator" / "emulator.exe"
-            with patch("android_emulator.find_tool", return_value=str(binary)), patch("android_emulator.data_dir", return_value=Path(directory)), patch("android_emulator.subprocess.Popen") as popen, patch("android_emulator.subprocess.run") as terminate:
-                process = popen.return_value
-                process.pid = 12345
-                process.poll.return_value = None
-                device = AndroidEmulator()
-                device.avds = Mock(return_value=["TestAVD"])
-                device._wait_for_startup = AsyncMock(side_effect=RunStopped())
-                with self.assertRaises(RunStopped):
-                    await device.start("TestAVD", headless=True)
-                self.assertEqual(popen.call_args.kwargs["cwd"], binary.parent.resolve())
-                self.assertEqual(popen.call_args.kwargs["env"]["PATH"].split(os.pathsep)[:2],
-                                 [str(binary.parent.resolve()), str(binary.parent.resolve() / "lib64")])
-                if os.name == "nt":
-                    self.assertEqual(terminate.call_args.args[0], ["taskkill", "/F", "/T", "/PID", "12345"])
-                else:
-                    process.terminate.assert_called_once()
+    async def test_android_playback_defaults_and_overrides(self):
+        cases = [
+            ([], True, True, False),
+            (["--live"], True, True, True),
+            (["--no-gyro"], False, True, False),
+            (["--no-accel", "--no-live"], True, False, False),
+            (["--no-gyro", "--no-accel"], False, False, False),
+            (["--gyro", "--accel", "--live"], True, True, True),
+        ]
+        for flags, gyro, accel, live in cases:
+            with self.subTest(flags=flags), patch("sys.argv", ["main.py", "--backend", "android", *flags]), \
+                    patch("android_emulator.AndroidEmulator"), patch("android_emulator.EmulatorLocation") as loc, \
+                    patch("main.follow_route") as run:
+                await main()
+                self.assertEqual(loc.call_args.kwargs, dict(gyro=gyro, accel=accel))
+                self.assertIs(run.await_args.args[-1].live, live)
+                self.assertEqual(run.await_args.kwargs["on_motion"] is not None, gyro or accel)
+
+    async def test_android_dry_run_stays_offline_and_quiet(self):
+        with patch("sys.argv", ["main.py", "--backend", "android", "--dry-run"]), \
+                patch("android_emulator.AndroidEmulator") as device, patch("main.follow_route") as run:
+            await main()
+            device.assert_not_called()
+            self.assertIs(run.await_args.args[-1].live, False)
+
+    async def test_android_check_skips_ios_and_route(self):
+        with patch("sys.argv", ["main.py", "--backend", "android", "--check"]), \
+                patch("android_emulator.AndroidEmulator") as emulator, patch("main.check_device") as ios:
+            await main()
+            emulator.return_value.manage.assert_called_once()
+            ios.assert_not_called()
+
+    async def test_console_uses_knots_and_preserves_altitude_on_stop(self):
+        location = EmulatorLocation("emulator-5554", clock=Mock(side_effect=[0., 1., 2.]))
+        location.command = AsyncMock()
+        location.writer = Mock(wait_closed=AsyncMock())
+        await location.set(0, 100, 32)
+        await location.set(0, 100.0000089932, 33.5)
+        await location.__aexit__(None, None, None)
+        commands = [call.args[0].split() for call in location.command.await_args_list]
+        self.assertEqual(commands[0][2:5], ["100.00000000", "0.00000000", "32.0000"])
+        self.assertAlmostEqual(float(commands[1][-1]), 1.94384, places=4)
+        self.assertEqual(commands[2][-3:], ["33.5000", "8", "0.000000"])
+        location.writer.close.assert_called_once()
+
+    async def test_gyro_is_restored_on_cancellation(self):
+        location = EmulatorLocation("emulator-5554", gyro=True)
+        writer = Mock(wait_closed=AsyncMock())
+        location.response = AsyncMock(return_value="OK")
+        location.command = AsyncMock(return_value="gyroscope = 0.1:-0.2:0")
+        with patch("asyncio.open_connection", return_value=(Mock(), writer)):
+            with self.assertRaises(asyncio.CancelledError):
+                async with location:
+                    await location.update_motion(Mock(gyro=(1., 2., 3.)))
+                    raise asyncio.CancelledError()
+        location.command.assert_awaited_with("sensor set gyroscope 0.10000000:-0.20000000:0.00000000")
+        writer.close.assert_called_once()
+
+    async def test_3d_route_and_gyro_without_csv(self):
+        route = FixedRoute([dict(lat=0, lng=0, altitude=10), dict(lat=0, lng=.001, altitude=15)])
+        motion = Motion(None, 3)
+        device = AsyncMock()
+        await follow_route(device, route, 3, 2, {"profile": "constant"}, motion,
+                           offline=True, with_altitude=True, on_motion=device.gyro)
+        self.assertEqual(device.set.await_args_list[0].args, (0, 0, 10))
+        self.assertGreater(device.set.await_args.args[2], 10)
+        self.assertEqual(device.gyro.await_count, device.set.await_count)
+        self.assertNotEqual(device.gyro.await_args.args[0].gyro, (0., 0., 0.))
+        self.assertEqual(int(motion.phase), 5)
+
+    async def test_console_failure_is_reported(self):
+        location = EmulatorLocation("emulator-5554")
+        location.reader = Mock(readline=AsyncMock(return_value=b"KO: unsupported\r\n"))
+        with self.assertRaisesRegex(RuntimeError, "unsupported"):
+            await location.response()
+
+    async def test_accel_only_keeps_gravity_and_restores_on_pause(self):
+        location = EmulatorLocation("emulator-5554", accel=True)
+        location.original["acceleration"] = (0., 9.81, 0.)
+        location.command = AsyncMock()
+        await location.update_motion(Mock(acceleration=(1., 2., 3.)))
+        location.command.assert_awaited_once_with(
+            "sensor set acceleration -2.00000000:12.81000000:-1.00000000")
+        await location.update_motion(None)
+        location.command.assert_awaited_with("sensor set acceleration 0.00000000:9.81000000:0.00000000")
+
+    async def test_sensor_cleanup_attempts_both_after_failure(self):
+        location = EmulatorLocation("emulator-5554", gyro=True, accel=True)
+        writer = Mock(wait_closed=AsyncMock())
+        location.response = AsyncMock(return_value="OK")
+        location.command = AsyncMock(side_effect=["gyroscope = 0:0:0", "acceleration = 0:9.8:0",
+                                                   RuntimeError("restore failed"), "OK"])
+        with patch("asyncio.open_connection", return_value=(Mock(), writer)):
+            with self.assertRaisesRegex(RuntimeError, "restore failed"):
+                async with location:
+                    pass
+        location.command.assert_awaited_with("sensor set gyroscope 0.00000000:0.00000000:0.00000000")
+        writer.close.assert_called_once()
+
+    def test_device_axes_preserve_magnitude(self):
+        from android_emulator import device_axes
+        from math import hypot
+        for baseline in ((0, 9.8, .8), (9.8, 0, 0), (0, 0, 9.8), (-2, 4, -7)):
+            vector = device_axes(baseline, (1, 2, 3))
+            self.assertAlmostEqual(hypot(*vector), hypot(1, 2, 3))
+        with self.assertRaises(ValueError):
+            device_axes((0, 0, 0), (1, 2, 3))
+
+    async def test_accel_routes_without_csv(self):
+        route = FixedRoute([dict(lat=0, lng=0), dict(lat=0, lng=.001)])
+        location = EmulatorLocation("emulator-5554", accel=True)
+        location.original["acceleration"] = (0., 9.8, 0.)
+        location.command = AsyncMock()
+        await follow_route(AsyncMock(), route, 3, 1, {"profile": "constant"}, Motion(None, 3),
+                           offline=True, on_motion=location.update_motion)
+        samples = {call.args[0] for call in location.command.await_args_list}
+        self.assertGreater(len(samples), 15)
+        self.assertTrue(all(value.startswith("sensor set acceleration ") for value in samples))

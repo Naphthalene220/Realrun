@@ -1,17 +1,11 @@
-"""
-run.py
-automatically run the route
-"""
+"""iOS route playback and pacing."""
 
-"""修正坐标误差，百度取点使用 BD-09 坐标系，iOS使用 WGS-09 坐标系，进行转换"""
 import math
 import time
 import random
 import asyncio
 from bisect import bisect_right
 from contextlib import asynccontextmanager
-
-from geopy.distance import geodesic
 
 from session_control import RunStopped, interruptible_sleep, pause_requested, raise_if_stopped, stop_requested
 from telemetry import TrackingLocation, distance_metres, emit
@@ -221,10 +215,6 @@ def route_wgs84(loc):
         return loc
     return [bd09Towgs84(point) for point in loc]
 
-# get the ditance according to the latitude and longitude
-def geodistance(p1, p2):
-    return geodesic((p1["lat"],p1["lng"]),(p2["lat"],p2["lng"])).m
-
 def smooth(start, end, i):
     i = (i-start)/(end-start)*math.pi
     return math.sin(i)**2
@@ -241,7 +231,6 @@ def randLoc(loc: list, d=0.000025, n=5):
         center["lng"] += i["lng"]
     center["lat"] /= len(result)
     center["lng"] /= len(result)
-    random.seed(time.time())
     for i in range(n):
         start = int(i*len(result)/n)
         end = int((i+1)*len(result)/n)
@@ -267,56 +256,82 @@ def randLoc(loc: list, d=0.000025, n=5):
         result[j]["lng"] +=  (result[j]["lng"]-center["lng"])/distance*offset*smooth(start, end, j)
     return result
 
-def fixLockT(loc: list, v, dt):
-    fixedLoc = []
-    t = 0
-    T = []
-    T.append(geodistance(loc[1],loc[0])/v)
-    a = loc[0].copy()
-    b = loc[1].copy()
-    j = 0
-    while t < T[0]:
-        xa = a["lat"] + j*(b["lat"]-a["lat"])/(max(1, int(T[0]/dt)))
-        xb = a["lng"] + j*(b["lng"]-a["lng"])/(max(1, int(T[0]/dt)))
-        fixedLoc.append({"lat": xa, "lng": xb})
-        j += 1
-        t += dt
-    for i in range(1, len(loc)):
-        T.append(geodistance(loc[(i+1)%len(loc)],loc[i])/v + T[-1])
-        a = loc[i].copy()
-        b = loc[(i+1)%len(loc)].copy()
-        j = 0
-        while t < T[i]:
-            xa = a["lat"] + j*(b["lat"]-a["lat"])/(max(1, int((T[i]-T[i-1])/dt)))
-            xb = a["lng"] + j*(b["lng"]-a["lng"])/(max(1, int((T[i]-T[i-1])/dt)))
-            fixedLoc.append({"lat": xa, "lng": xb})
-            j += 1
-            t += dt
-    return fixedLoc
 
 class MetricRoute:
     """Interpolate by metres along WGS84 segments instead of rounded point counts."""
 
     def __init__(self, points):
         self.points = []
+        self.heights = []
         for point in points:
             value = (point["lat"], point["lng"])
             if not self.points or distance_metres(self.points[-1], value) > .001:
                 self.points.append(value)
+                self.heights.append(point.get("altitude"))
         if len(self.points) > 1 and distance_metres(self.points[0], self.points[-1]) < .001:
             self.points.pop()
+            self.heights.pop()
         if len(self.points) < 2:
             raise ValueError("路线至少需要两个不同的坐标点。")
         self.points.append(self.points[0])
+        self.heights.append(self.heights[0])
         self.cumulative = [0.0]
         for a, b in zip(self.points, self.points[1:]):
             self.cumulative.append(self.cumulative[-1] + distance_metres(a, b))
         self.length = self.cumulative[-1]
 
-    def sample(self, travelled):
+    @classmethod
+    def for_lap(cls, route, rng=random):
+        if not isinstance(route, FixedRoute):
+            return cls(route_wgs84(randLoc(route, n=min(len(route), random.randint(5, 9)))))
+        base = cls(route)
+        if not (route.lateral_metres or route.altitude_metres):
+            return base
+
+        # Interpolate independent offsets by distance, not by GPS sample count.
+        # Leave the first/last few metres unchanged for the fractional lap carry.
+        segments = max(2, round(base.length / 65))
+        margin = min(7., base.length / 10)
+
+        def profile(limit):
+            return [0.] + [rng.uniform(-limit, limit) for _ in range(segments - 1)] + [0.]
+
+        lateral = profile(route.lateral_metres)
+        vertical = profile(route.altitude_metres)
+        varied = []
+        for i, (lat, lng) in enumerate(base.points[:-1]):
+            distance = base.cumulative[i]
+            fraction = (distance - margin) / (base.length - 2 * margin)
+            u = segments * min(1., max(0., fraction))
+            j = min(int(u), segments - 1)
+            weight = (1 - math.cos(math.pi * (u - j))) / 2
+            side = lateral[j] * (1 - weight) + lateral[j + 1] * weight
+            rise = vertical[j] * (1 - weight) + vertical[j + 1] * weight
+
+            # Offset along the local normal in a tangent plane measured in metres.
+            if side:
+                a, b = base.sample(distance - 4), base.sample(distance + 4)
+                scale = math.cos(math.radians(lat))
+                east, north = (b[1] - a[1]) * scale, b[0] - a[0]
+                norm = math.hypot(east, north)
+                if norm and abs(scale) > 1e-8:
+                    degrees = math.degrees(side / 6371008.8)
+                    lat += degrees * east / norm
+                    lng -= degrees * north / (norm * scale)
+            point = {"lat": lat, "lng": lng}
+            if base.heights[i] is not None:
+                point["altitude"] = base.heights[i] + rise
+            varied.append(point)
+        return cls(varied)
+
+    def segment(self, travelled):
         travelled %= self.length
         index = min(bisect_right(self.cumulative, travelled) - 1, len(self.points) - 2)
         fraction = (travelled - self.cumulative[index]) / (self.cumulative[index + 1] - self.cumulative[index])
+        return index, fraction
+
+    def sample(self, travelled):
+        index, fraction = self.segment(travelled)
         a, b = self.points[index:index + 2]
         return tuple(a[i] + (b[i] - a[i]) * fraction for i in (0, 1))
 
@@ -338,24 +353,38 @@ class MetricRoute:
         return 1.0 - .18 * math.acos(cosine) / math.pi * (1.0 - distance_to_turn / lookahead)
 
 
-async def run1(loc_sim, loc: list, model, dt=DT, *, clock=None, sleep=None, pause=None):
+async def run1(loc_sim, loc: list, model, dt=DT, *, clock=None, sleep=None, pause=None, motion=None,
+               with_altitude=False, on_motion=None):
     """Advance by real elapsed time; slow device calls do not slow the route clock."""
     clock, sleep = clock or time.monotonic, sleep or asyncio.sleep
-    if not isinstance(loc, FixedRoute):
-        loc = randLoc(loc, n=min(len(loc), random.randint(5, 9)))
-    path = MetricRoute(route_wgs84(loc))
+    path = MetricRoute.for_lap(loc)
     model.start_lap()
     progress = getattr(model, "_lap_remainder", 0.0)
+    async def send_fix():
+        point = path.sample(progress)
+        if with_altitude:
+            point += (motion.elevation(path, progress),)
+        await loc_sim.set(*point)
+        if motion is not None:
+            motion.record(path, progress, model.elapsed, model.distance,
+                          final=model.reached_target() or model.time_limit - model.elapsed < 1e-9)
+            if on_motion:
+                await on_motion(motion)
+
     if getattr(model, "_last_sample_time", None) is None:
         if stop_requested():
             raise RunStopped()
         now = clock()
-        await loc_sim.set(*path.sample(progress))
+        await send_fix()
         model._last_sample_time = now
     while not model.reached_target() and model.elapsed < model.time_limit:
         if stop_requested():
             raise RunStopped()
         remaining_time = model.time_limit - model.elapsed
+        # Avoid a sub-ULP final interval stalling a virtual clock.
+        if remaining_time < 1e-9:
+            model.elapsed = model.time_limit
+            break
         await sleep(max(0.0, model._last_sample_time + min(dt, remaining_time) - clock()))
         if stop_requested():
             raise RunStopped()
@@ -373,7 +402,7 @@ async def run1(loc_sim, loc: list, model, dt=DT, *, clock=None, sleep=None, paus
         movement = min(velocity * delta, remaining)
         model.distance = min(model.target_distance, previous_distance + movement)
         progress += movement
-        await loc_sim.set(*path.sample(progress))
+        await send_fix()
         model._last_sample_time = now
         if progress >= path.length:
             # Carry the fractional remainder into the next lap; do not insert
@@ -381,20 +410,29 @@ async def run1(loc_sim, loc: list, model, dt=DT, *, clock=None, sleep=None, paus
             model._lap_remainder = progress % path.length
             return
 
-async def follow_route(loc_sim, loc, speed, duration_seconds=None, variation=None):
-    """Feed the same route to either an iOS or Android location provider."""
+async def follow_route(loc_sim, loc, speed, duration_seconds=None, variation=None, motion=None, *, offline=False,
+                       with_altitude=False, on_motion=None):
+    if (with_altitude or on_motion) and motion is None:
+        raise ValueError("模拟海拔或惯性传感器需要运动模型")
+    interval = .04 if on_motion else DT
     if len(loc) < 2:
         raise ValueError("路线至少需要两个坐标点。")
-    random.seed(time.time())
-    model = build_pace_model(speed, DT, duration_seconds, variation)
-    loc_sim = TrackingLocation(loc_sim)
+    model = build_pace_model(speed, interval, duration_seconds, variation)
+    virtual_time = 0.0
+
+    async def advance(seconds):
+        nonlocal virtual_time
+        virtual_time += seconds
+
+    clock = (lambda: virtual_time) if offline else time.monotonic
+    loc_sim = TrackingLocation(loc_sim, clock=clock)
     emit("run_state", state="running")
     print(f"速度波动：{model.describe()}", flush=True)
 
     # Schedule the last (possibly fractional) sample on the route clock. Use a
     # separate deadline only to bound an unresponsive provider's acknowledgement.
     grace = min(2.0, max(.35, (duration_seconds or 0) * .1))
-    limit = asyncio.timeout(duration_seconds + grace if duration_seconds else None)
+    limit = asyncio.timeout(duration_seconds + grace if duration_seconds and not offline else None)
 
     async def pause():
         # Keep the current GPS connection open, but don't spend the route's
@@ -402,18 +440,22 @@ async def follow_route(loc_sim, loc, speed, duration_seconds=None, variation=Non
         loop = asyncio.get_running_loop()
         limit.reschedule(None)
         await loc_sim.hold()
+        if on_motion:
+            await on_motion(None)
         emit("run_state", state="paused")
         while pause_requested():
             await interruptible_sleep(.1)
         raise_if_stopped()
         await loc_sim.resume()
-        if duration_seconds:
+        if duration_seconds and not offline:
             limit.reschedule(loop.time() + model.time_limit - model.elapsed + grace)
         emit("run_state", state="running")
 
     async def loop():
         while True:
-            await run1(loc_sim, loc, model, dt=DT, pause=pause)
+            await run1(loc_sim, loc, model, dt=interval, pause=pause, motion=motion,
+                       with_altitude=with_altitude, on_motion=on_motion,
+                       clock=clock, sleep=advance if offline else None)
             if model.reached_target():
                 print(f"已达到目标里程 {model.distance_label()}", flush=True)
                 return "completed"
@@ -446,13 +488,6 @@ async def follow_route(loc_sim, loc, speed, duration_seconds=None, variation=Non
         emit("run_state", state="stopped", reason=reason)
 
 
-async def run(address, port, loc: list, v, d=15, duration_seconds=None, variation=None):
-    from pymobiledevice3.remote.remote_service_discovery import RemoteServiceDiscoveryService
-
-    async with RemoteServiceDiscoveryService((address, port)) as rsd:
-        await run_on_provider(rsd, loc, v, duration_seconds, variation)
-
-
 @asynccontextmanager
 async def ios_location(rsd):
     from pymobiledevice3.services.dvt.instruments.location_simulation import LocationSimulation
@@ -465,11 +500,11 @@ async def ios_location(rsd):
             finally:
                 try:
                     await asyncio.wait_for(loc_sim.clear(), timeout=5)
-                    print("已恢复真实定位", flush=True)
+                    print("已发送恢复真实定位请求", flush=True)
                 except Exception as error:
                     raise RuntimeError(f"清除模拟定位失败，请解锁并重新连接设备：{error}") from error
 
 
-async def run_on_provider(rsd, loc, v, duration_seconds=None, variation=None):
+async def run_on_provider(rsd, loc, v, duration_seconds=None, variation=None, motion=None):
     async with ios_location(rsd) as loc_sim:
-        await follow_route(loc_sim, loc, v, duration_seconds, variation)
+        await follow_route(loc_sim, loc, v, duration_seconds, variation, motion)

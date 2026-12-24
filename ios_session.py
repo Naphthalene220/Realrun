@@ -103,12 +103,6 @@ async def developer_services_ready(rsd):
         return False
 
 
-async def mount_image():
-    serial = await device_serial()
-    async with device_tunnel(serial) as rsd:
-        await mount_connected(rsd)
-
-
 @asynccontextmanager
 async def developer_provider():
     serial = await device_serial()
@@ -123,19 +117,11 @@ async def developer_provider():
         yield rsd
 
 
-async def run_ios(loc, speed, duration_seconds=None, variation=None):
+async def run_ios(loc, speed, duration_seconds=None, variation=None, motion=None):
     from run import run_on_provider
 
     async with developer_provider() as rsd:
-        await run_on_provider(rsd, loc, speed, duration_seconds, variation)
-
-
-async def hold_ios(point_file):
-    from fixed_location import hold_point
-    from run import ios_location
-
-    async with developer_provider() as rsd, ios_location(rsd) as location:
-        await hold_point(location.set, point_file)
+        await run_on_provider(rsd, loc, speed, duration_seconds, variation, motion)
 
 
 async def clear_ios():

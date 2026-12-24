@@ -1,22 +1,10 @@
-import asyncio
 import unittest
 from unittest.mock import AsyncMock, Mock
 
 from telemetry import TrackingLocation
-from run import build_pace_model
-from worker import apply_profile
 
 
 class TelemetryTests(unittest.IsolatedAsyncioTestCase):
-    def test_explicit_ui_profile_overrides_default_config_percentages(self):
-        original = {"profile": "recreational", "cvPercent": 6, "fatiguePercent": 3, "targetDistance": 6000}
-        steady = build_pace_model(4.8, variation=apply_profile(original, "steady"))
-        variable = build_pace_model(4.8, variation=apply_profile(original, "variable"))
-        self.assertEqual(steady.cv, .03)
-        self.assertEqual(variable.cv, .10)
-        self.assertEqual(steady.target_distance, 6000)
-        self.assertEqual(original["cvPercent"], 6)
-
     async def test_failed_device_write_does_not_create_a_trail_point(self):
         provider = Mock()
         provider.set = AsyncMock(side_effect=RuntimeError("device disconnected"))

@@ -1,7 +1,6 @@
 import time
 
 from pymobiledevice3.lockdown import create_using_usbmux, LockdownClient
-from pymobiledevice3.services.amfi import AmfiService
 from pymobiledevice3.exceptions import NoDeviceConnectedError
 from session_control import interruptible_sleep, raise_if_stopped
 
@@ -36,19 +35,3 @@ async def get_usbmux_lockdownclient() -> LockdownClient:
         await interruptible_sleep(RETRY_INTERVAL_SECONDS)
         lockdown = await _connect_with_retry(timeout=RETRY_INTERVAL_SECONDS * 5)
     return lockdown
-
-
-def get_version(lockdown: LockdownClient):
-    return lockdown.all_values.get("ProductVersion")
-
-
-async def get_developer_mode_status(lockdown: LockdownClient):
-    return await lockdown.get_developer_mode_status()
-
-
-async def reveal_developer_mode(lockdown: LockdownClient):
-    await AmfiService(lockdown).reveal_developer_mode_option_in_ui()
-
-
-async def enable_developer_mode(lockdown: LockdownClient):
-    await AmfiService(lockdown).enable_developer_mode()

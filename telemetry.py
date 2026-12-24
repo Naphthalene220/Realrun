@@ -1,4 +1,4 @@
-"""Opt-in worker events, emitted only after a location provider accepts a fix."""
+"""Opt-in CLI events, emitted only after a location provider accepts a fix."""
 
 import json
 import math
@@ -27,14 +27,13 @@ class TrackingLocation:
         self.started = None
         self.previous = None
         self.previous_time = None
+        self.extra = ()
         self.distance = 0.0
         self.sequence = 0
 
     async def hold(self):
-        # A repeated fix tells Android to report zero speed. It adds no
-        # route point and leaves iOS at the same coordinate.
         if self.previous is not None:
-            await self.provider.set(*self.previous)
+            await self.provider.set(*self.previous, *self.extra)
 
     async def resume(self):
         if self.previous is not None:
@@ -43,13 +42,14 @@ class TrackingLocation:
             self.started += now - self.previous_time
             self.previous_time = now
 
-    async def set(self, latitude, longitude):
+    async def set(self, latitude, longitude, *extra):
         if not all(math.isfinite(value) for value in (latitude, longitude)) or not (-90 <= latitude <= 90 and -180 <= longitude <= 180):
             raise ValueError("定位坐标无效。")
         # Timestamp the requested sample, then publish only after acceptance.
         # Provider acknowledgement time is transport latency, not travel time.
         now = self.clock()
-        await self.provider.set(latitude, longitude)
+        await self.provider.set(latitude, longitude, *extra)
+        self.extra = extra
         if self.started is None:
             self.started = now
         speed = 0.0

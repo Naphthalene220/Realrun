@@ -1,2 +1,0 @@
-APP_VERSION = "1.6.0"
-GITHUB_REPOSITORY = "Obladi0617/Realrun"

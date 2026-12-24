@@ -1,4 +1,5 @@
 import math
+import random
 from pathlib import Path
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
@@ -24,11 +25,41 @@ def position(east, north=0):
 
 
 class PaceTimingTests(unittest.IsolatedAsyncioTestCase):
-    async def test_west_track_follows_the_wgs84_loop_without_coordinate_offsets(self):
+    def test_original_west_track_remains_available(self):
+        route = load_route(Path(__file__).resolve().parents[1] / "ZJGWestTrack400.geojson")
+        self.assertAlmostEqual(MetricRoute(route).length, 400, delta=1)
+
+    def test_west_lap_variation_is_bounded_and_non_cumulative(self):
+        route = load_route(Path(__file__).resolve().parents[1] / "ZJGWestTrack.geojson")
+        base = MetricRoute(route)
+        rng = random.Random(123)
+        last = base
+        for _ in range(30):
+            lap = MetricRoute.for_lap(route, rng)
+            self.assertNotEqual(lap.points, last.points)
+            self.assertNotEqual(lap.heights, last.heights)
+            for a, b in zip(lap.points, base.points):
+                self.assertLessEqual(distance_metres(a, b), .60001)
+            for a, b in zip(lap.heights, base.heights):
+                self.assertLessEqual(abs(a - b), .15001)
+            for i in (0, 1, -2, -1):
+                self.assertEqual(lap.points[i], base.points[i])
+                self.assertEqual(lap.heights[i], base.heights[i])
+            last = lap
+        route.lateral_metres = route.altitude_metres = 0
+        unchanged = MetricRoute.for_lap(route)
+        self.assertEqual(unchanged.points, base.points)
+        self.assertEqual(unchanged.heights, base.heights)
+
+    async def test_west_track_preserves_wgs84_start_and_elevation(self):
         route = load_route(Path(__file__).resolve().parents[1] / "ZJGWestTrack.geojson")
         self.assertEqual(route[0], route[-1])
         path = MetricRoute(route)
-        self.assertAlmostEqual(path.length, 400, delta=1)
+        self.assertAlmostEqual(path.length, 422.8, delta=.1)
+        self.assertTrue(all(math.isfinite(h) for h in path.heights))
+        self.assertAlmostEqual(min(path.heights), 3.73)
+        self.assertAlmostEqual(max(path.heights), 4.18)
+        self.assertLess(max(abs(b-a) for a,b in zip(path.heights, path.heights[1:])), .1)
 
         provider = AsyncMock()
         clock = FakeClock()
