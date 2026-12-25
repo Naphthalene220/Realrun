@@ -1,86 +1,31 @@
 # RealRun CLI
 
-# 开发进度
-- ios端可以正常使用，但是无法模拟海拔、陀螺仪等数据。其中海拔显示为0，海拔精度显示-1（无效）。（使用[ios-attitude](https://github.com/Naphthalene220/ios-attitude)实验获得）
-- android模拟器可以在本机模拟海拔、陀螺仪、加速度，在模拟器内部Keep运动软件中可以正常使用，但是在zdty中无法正常显示地图，提示GPS信号弱，无法正常模拟。(另外我尝试了上游项目中的Android模拟器实现同样出现了相似的问题)
-
-# 简介
-
-RealRun 是一个用 Python 编写的路线回放工具，支持通过 USB 连接 iPhone、控制 Android Studio 模拟器，也可以离线生成运动数据并导出 CSV。
+RealRun 是一个用 Python 编写的路线回放工具，支持通过 USB 或 iap2loc 蓝牙连接 iPhone、控制 Android Studio 模拟器，也可以离线生成运动数据并导出 CSV。
 
 | 运行模式 | 用途 |
 | --- | --- |
 | 离线回放 | 加速预览路线、配速和运动数据，无需连接设备 |
-| iOS 真机（默认） | 沿路线发送经纬度，退出时请求恢复真实定位 |
+| iOS 真机（USB，默认） | 沿路线发送经纬度，退出时请求恢复真实定位 |
+| iOS 蓝牙（iap2loc） | 发送经纬度与海拔，需在手机验证垂直精度 |
 | Android 模拟器 | 回放 GPS 位置、海拔和速度，默认开启三轴陀螺仪和加速度输入 |
 
 步数、步频、步长和心率由本地模型估算，仅用于终端显示或 CSV 分析。程序不会将这些数据写入系统健康记录。
 
-## 安装
+## 开发进度
+- ios真机可以正常使用，但是无法模拟海拔、陀螺仪等数据。其中海拔显示为0，海拔精度显示-1（无效）。（使用[ios-attitude](https://github.com/Naphthalene220/ios-attitude)实验获得）
+- ios 蓝牙可以正常使用，可以模拟海拔，无法模拟陀螺仪数据，但是受限于蓝牙刷新频率，在实际使用的时候位置坐标会跳跃（1s更新1次）
+- android模拟器可以在本机模拟海拔、陀螺仪、加速度，在模拟器内部Keep运动软件中可以正常使用，但是在zdty中无法正常显示地图，提示GPS信号弱，无法正常模拟(另外我尝试了[上游项目](https://github.com/Obladi0617/Realrun)中的Android模拟器实现同样出现了相似的问题)。
 
-需要 Python 3.11 或更高版本。离线回放只需 Python 依赖。连接设备时，按需安装对应平台的工具。
+## macOS 安装
 
-### Windows（PowerShell）
+需要 Python 3.11 或更高版本和 Git。首次使用时，打开终端下载项目。已有仓库可直接进入项目根目录。
 
-安装 [Python 3.12 64 位](https://www.python.org/downloads/windows/) 和 [Git for Windows](https://git-scm.com/download/win)。首次使用时打开 PowerShell，下载项目并进入目录。如果已下载仓库，直接在项目根目录打开 PowerShell 即可。
-
-```powershell
+```bash
 git clone https://github.com/Naphthalene220/Realrun.git
 cd Realrun
 ```
 
-在 Windows 上新建虚拟环境，不要复制 macOS 的 `.venv` 目录。以下命令直接调用虚拟环境中的解释器，无需激活环境或修改 PowerShell 执行策略。
-
-```powershell
-py -3.12 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
-.\.venv\Scripts\python.exe main.py --dry-run --seconds 30 --live
-```
-
-如果找不到 `py`，请用 `python --version` 确认版本，再用 `python -m venv .venv` 创建环境。之后每次打开 PowerShell，只需进入项目目录，直接运行下方命令。
-
-#### Windows 上使用 Android 模拟器
-
-1. 在 Intel 或 AMD 的 64 位 Windows 10/11 电脑上启用 BIOS/UEFI 虚拟化。在「启用或关闭 Windows 功能」中勾选「Windows 虚拟机监控程序平台」（Windows Hypervisor Platform），按提示重启。参见 [Google 硬件加速指南](https://developer.android.com/studio/run/emulator-acceleration)。
-2. 安装 [Android Studio](https://developer.android.com/studio)，在 SDK Manager 中安装 Android Emulator 和 Android SDK Platform-Tools。
-3. 在 Device Manager 中创建一台虚拟手机，例如 Pixel 5，选择 Android 15（API 35）Google APIs **x86_64** 镜像。安装应用时请确认 APK 支持该镜像的 CPU 架构。
-4. 依次列出虚拟机、启动、检查连接，再按默认配置回放。下列命令适用于只配置了一台虚拟机的情况。
-
-```powershell
-.\.venv\Scripts\python.exe main.py --backend android --list-avds
-.\.venv\Scripts\python.exe main.py --backend android --start
-.\.venv\Scripts\python.exe main.py --backend android --check
-.\.venv\Scripts\python.exe main.py --backend android
-```
-
-找不到 ADB 或模拟器时，先在 SDK Manager 查看 Android SDK Location。若使用默认安装路径，可在当前 PowerShell 窗口执行以下命令检查 SDK 和硬件加速。
-
-```powershell
-$env:ANDROID_HOME = "$env:LOCALAPPDATA\Android\Sdk"
-& "$env:ANDROID_HOME\emulator\emulator.exe" -accel-check
-.\.venv\Scripts\python.exe main.py --backend android --list-avds
-```
-
-#### Windows 上连接 iPhone
-
-按 [pymobiledevice3 的 Windows 安装说明](https://github.com/doronz88/pymobiledevice3/blob/master/docs/installation.md#platform-notes)，优先安装 [桌面版 iTunes](https://www.apple.com/itunes/download/win64) 提供的 Apple Mobile Device Service。用 USB 连接 iOS 17.4 或更新版本的 iPhone，解锁并信任电脑，开启开发者模式。
-
-```powershell
-# 检查连接
-.\.venv\Scripts\python.exe main.py --check
-
-# 回放 1 分钟
-.\.venv\Scripts\python.exe main.py -m 1
-
-# 仅在定位未恢复时执行
-.\.venv\Scripts\python.exe main.py --clear
-```
-
-在 Windows 上执行下文示例时，将 `python main.py` 替换为 `.\.venv\Scripts\python.exe main.py`，其他参数保持不变。
-
-### macOS
-
-在项目根目录执行以下命令。
+创建虚拟环境并安装依赖。离线回放无需安装 iap2loc 或 Android Studio。
 
 ```bash
 python3 -m venv .venv
@@ -106,6 +51,8 @@ python main.py --dry-run --route ZJGWestTrack.geojson --seconds 60 --csv run.csv
 
 `--csv` 只创建新文件，重复运行时请更换文件名。使用 `python main.py --help` 查看全部选项。
 
+默认回放[紫金港西田径场路线](ZJGWestTrack.geojson)，目标距离为 3.2 公里，基准配速约为 5 分 30 秒/公里。使用 `--seconds` 或 `-m` 可缩短试跑时间。连接设备前，请先按下文对应模式完成设置。
+
 ### 固定海拔
 
 使用 `--altitude` 指定本次回放的恒定海拔（米），可设为零或负数。该选项覆盖路线高程、海拔波动和逐圈海拔偏移，保留水平轨迹变化。省略时沿用原有配置。
@@ -115,9 +62,66 @@ python main.py --dry-run --altitude 4.5 --seconds 30 --live
 python main.py --backend android --altitude 4.5 --seconds 30
 ```
 
-程序固定的是本地模型和发往模拟器的 GPS 海拔值。第三方应用可能自行换算或使用其他高度来源。当前 iOS 真机接口不支持此选项。
+`--altitude` 适用于离线回放、iOS 蓝牙和 Android 模拟器。默认的 iOS USB 模式只发送经纬度。第三方应用可能自行换算海拔或使用其他高度来源。
 
-## iOS 真机
+## iOS 蓝牙海拔回放
+
+### 连接和回放
+
+1. 安装 [iap2loc 桌面版 v0.2.4](https://github.com/D1ngtalk/iap2loc/releases/tag/v0.2.4)。Apple 芯片 Mac 选 `arm64`，Intel Mac 选 `x64`。启动后允许蓝牙访问。
+2. 在[本机控制台](http://127.0.0.1:8737/)连接目标 iPhone，确认蓝牙认证成功。所有会话共享同一位置，请只保留一个蓝牙会话，回放期间不要同时在地图上改点。若控制台使用其他端口，请在每条蓝牙命令中加上 `--iap2loc-port 端口号`。
+3. 在项目目录运行以下命令，按路线高程回放西操轨迹。
+
+```bash
+python main.py --backend iap2loc
+```
+
+默认立即起跑，每 0.2 秒向 iap2loc 更新经纬度和海拔。即使手机尚未订阅定位，路线和里程也会继续推进。手机订阅后从当前位置开始接收，不会补发之前的轨迹。
+
+如果需要时间打开手机 App，改用 `--wait-start`。程序会保持起点和海拔，等你在终端按回车后再计时。
+
+```bash
+python main.py --backend iap2loc --wait-start
+```
+
+**回放结束或按 `Ctrl+C` 后，iap2loc 会保留最后一个位置。** 请执行以下命令断开蓝牙定位会话，并在手机上确认定位恢复。
+
+```bash
+python main.py --backend iap2loc --clear
+```
+
+### 检查定位和海拔
+
+在 iPhone 上打开定位 App 并允许精确位置，然后按需运行 `--check`。它会检查蓝牙认证、携带海拔的 GGA 报文订阅和定位发送计数。正常回放无需先运行检查。
+
+```bash
+python main.py --backend iap2loc --check
+```
+
+要验证 iPhone 实际收到的海拔，可分别运行两次定高测试，每次 30 秒。
+
+```bash
+python main.py --backend iap2loc --altitude 4.5 --seconds 30
+python main.py --backend iap2loc --altitude 24.5 --seconds 30
+python main.py --backend iap2loc --clear
+```
+
+在 AltitudeTest 中观察新定位的海拔是否随设定变化约 20 米，且垂直精度大于 0。控制台回读只说明 iap2loc 接受了设定，CSV 记录的是本地模拟值。
+
+RealRun 使用单点模式，关闭 iap2loc 的位置和海拔随机偏移，将定位质量设为 1、卫星数设为 8。它不改写速度、航向或发送周期。断开会话后，控制台参数不会自动还原。
+
+### macOS 出现 iAP2 SDP 查询超时
+
+设备已配对但没有缓存服务记录时，解锁手机并靠近 Mac，打开「设置 → 蓝牙」。用 Xcode 命令行工具编译并运行以下工具，把名称换成设备全名。
+
+```bash
+clang -fobjc-arc -framework Foundation -framework IOBluetooth util/refresh_iap2.m -o /tmp/realrun-refresh-iap2
+/tmp/realrun-refresh-iap2 '你的 iPhone 名称'
+```
+
+工具只检查配对设备，缺少缓存时查询服务并等待约 18 秒。找到服务记录后在控制台移除失败会话并重新连接。
+
+## iOS 真机（USB）
 
 需要 iOS 17.4 或更高版本。用 USB 连接一台设备，解锁并信任电脑，在「设置 → 隐私与安全性」中开启开发者模式。首次回放可能需要联网下载开发者镜像。
 
@@ -138,7 +142,7 @@ python main.py
 python main.py --clear
 ```
 
-iOS 接口只发送经纬度。终端和 CSV 中的海拔、角速度及加速度均为本地模拟值。
+USB 模式只发送经纬度。使用 [ios-attitude](https://github.com/Naphthalene220/ios-attitude) 测试时，手机显示海拔 0 米、垂直精度 −1 米，海拔无效。终端和 CSV 中的海拔、角速度及加速度均为本地模拟值。
 
 ## Android 模拟器
 
@@ -180,6 +184,10 @@ python main.py --backend android
 python main.py --backend android --stop
 ```
 
+### 应用兼容性
+
+本地测试中，Keep 可以正常使用模拟器定位。zdty 提示 GPS 信号弱，地图无法正常显示。使用[上游项目](https://github.com/Obladi0617/Realrun)的 Android 模拟器实现时也遇到了相同问题。
+
 ### 应用管理
 
 将示例路径和包名替换为自己的 APK 文件和应用包名。安装、启动应用和路线回放需要分别执行。
@@ -204,9 +212,11 @@ python main.py --backend android --open com.example.app
 | `motion.cadence` | `170` | 基准步频，单位为步/分钟 |
 
 ### 停止条件
+
 距离和时长先到即停。`--seconds` 和 `-m`（`--minutes`）只能选一个，均使用整数。省略时长或指定 `-m 0` 时只按距离停止。要只按时长回放，将 `targetDistance` 设为 `0`，并指定正的时长。
 
 ### 配速波动
+
 `speedVariation` 下显式填写的 `cvPercent`、`correlationTime`、`fatiguePercent` 和 `lapPercent` 会覆盖预设。若想直接使用某个预设，请移除这四项，保留 `profile` 和 `targetDistance`。
 
 ## 路线文件
@@ -221,7 +231,7 @@ python main.py --backend android --open com.example.app
 
 默认路线的长度按 GPS 轨迹计算。海拔取自去除逐圈漂移后的 GPX 记录，约 3.73–4.18 米，仅作回放参考。`motion.altitude` 和 `motion.amplitude` 仅作用于二维路线。
 
-西操 GPX 版每圈都以原始路线为基准，沿跑道平滑改变横向位置和海拔，起终点附近保持不变。可在 [ZJGWestTrack.geojson](ZJGWestTrack.geojson) 的 `properties.lapVariation` 中调整模拟范围。横向偏移上限 `lateralMetres` 默认为 0.6 米，海拔偏移上限 `altitudeMetres` 默认为 0.15 米。两项均设为 `0` 即可固定路线和海拔。偏移属于模拟值，会影响每圈长度和累计爬升。
+西操 GPX 版每圈都以原始路线为基准，沿跑道平滑改变横向位置和海拔，起终点附近保持不变。可在 [ZJGWestTrack.geojson](ZJGWestTrack.geojson) 的 `properties.lapVariation` 中调整模拟范围。横向偏移上限 `lateralMetres` 默认为 0.6 米，海拔偏移上限 `altitudeMetres` 默认为 0.15 米。两项均设为 `0` 可关闭逐圈偏移，仍会保留路线原有的高程变化。要全程保持同一海拔，请使用 `--altitude`。偏移属于模拟值，会影响每圈长度和累计爬升。
 
 自定义路线推荐使用 GeoJSON。保存一个 `Feature`，将 `geometry.type` 设为 `LineString`，提供至少两个不同的 WGS84 坐标点。每个点按经度、纬度、可选海拔（米）的顺序排列。所有点都提供海拔时，程序沿路段插值。全部省略时使用 `motion` 配置。路线会从终点连回起点并循环。
 
@@ -244,4 +254,8 @@ python main.py --backend android --open com.example.app
 
 ## 许可与致谢
 
-本项目采用 [Mozilla Public License 2.0](LICENSE)，基于 [RealRun](https://github.com/Obladi0617/Realrun) 和 [iOSRealRun](https://github.com/iOSRealRun/iOSRealRun-cli-17)，使用 [pymobiledevice3](https://github.com/doronz88/pymobiledevice3) 连接 iOS 设备。西田径场 400 米版路线参考了[学校公布的跑道长度](https://tyys.zju.edu.cn/redir.php?catalog_id=172636)和 [OpenStreetMap 场地数据](https://www.openstreetmap.org/way/817997262)（[© OpenStreetMap contributors](https://www.openstreetmap.org/copyright)）。
+RealRun CLI 采用 [Mozilla Public License 2.0](LICENSE)。
+
+- 本项目基于 [RealRun](https://github.com/Obladi0617/Realrun) 和 [iOSRealRun](https://github.com/iOSRealRun/iOSRealRun-cli-17) 开发。
+- iOS USB 模式使用 [pymobiledevice3](https://github.com/doronz88/pymobiledevice3) 连接设备并回放经纬度。
+- iOS 蓝牙模式通过本机 HTTP 接口调用 [D1ngtalk/iap2loc](https://github.com/D1ngtalk/iap2loc)，由其向 iPhone 发送定位和海拔数据。iap2loc 需单独安装，采用 [GPL-3.0](https://github.com/D1ngtalk/iap2loc/blob/v0.2.4/LICENSE)。

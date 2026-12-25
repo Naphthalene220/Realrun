@@ -354,17 +354,21 @@ class MetricRoute:
 
 
 async def run1(loc_sim, loc: list, model, dt=DT, *, clock=None, sleep=None, pause=None, motion=None,
-               with_altitude=False, on_motion=None):
+               with_altitude=False, on_motion=None, before_start=None):
     """Advance by real elapsed time; slow device calls do not slow the route clock."""
     clock, sleep = clock or time.monotonic, sleep or asyncio.sleep
     path = MetricRoute.for_lap(loc)
     model.start_lap()
     progress = getattr(model, "_lap_remainder", 0.0)
-    async def send_fix():
+
+    def current_point():
         point = path.sample(progress)
         if with_altitude:
             point += (motion.elevation(path, progress),)
-        await loc_sim.set(*point)
+        return point
+
+    async def send_fix():
+        await loc_sim.set(*current_point())
         if motion is not None:
             motion.record(path, progress, model.elapsed, model.distance,
                           final=model.reached_target() or model.time_limit - model.elapsed < 1e-9)
@@ -374,6 +378,9 @@ async def run1(loc_sim, loc: list, model, dt=DT, *, clock=None, sleep=None, paus
     if getattr(model, "_last_sample_time", None) is None:
         if stop_requested():
             raise RunStopped()
+        if before_start:
+            await before_start(*current_point())
+            raise_if_stopped()
         now = clock()
         await send_fix()
         model._last_sample_time = now
@@ -411,7 +418,7 @@ async def run1(loc_sim, loc: list, model, dt=DT, *, clock=None, sleep=None, paus
             return
 
 async def follow_route(loc_sim, loc, speed, duration_seconds=None, variation=None, motion=None, *, offline=False,
-                       with_altitude=False, on_motion=None):
+                       with_altitude=False, on_motion=None, before_start=None):
     if (with_altitude or on_motion) and motion is None:
         raise ValueError("模拟海拔或惯性传感器需要运动模型")
     interval = .04 if on_motion else DT
@@ -434,6 +441,14 @@ async def follow_route(loc_sim, loc, speed, duration_seconds=None, variation=Non
     grace = min(2.0, max(.35, (duration_seconds or 0) * .1))
     limit = asyncio.timeout(duration_seconds + grace if duration_seconds and not offline else None)
 
+    async def hold_start(*point):
+        limit.reschedule(None)
+        emit("run_state", state="paused")
+        await before_start(*point)
+        if duration_seconds and not offline:
+            limit.reschedule(asyncio.get_running_loop().time() + duration_seconds + grace)
+        emit("run_state", state="running")
+
     async def pause():
         # Keep the current GPS connection open, but don't spend the route's
         # time budget or integrate the wall-clock gap into the next fix.
@@ -455,6 +470,7 @@ async def follow_route(loc_sim, loc, speed, duration_seconds=None, variation=Non
         while True:
             await run1(loc_sim, loc, model, dt=interval, pause=pause, motion=motion,
                        with_altitude=with_altitude, on_motion=on_motion,
+                       before_start=hold_start if before_start else None,
                        clock=clock, sleep=advance if offline else None)
             if model.reached_target():
                 print(f"已达到目标里程 {model.distance_label()}", flush=True)

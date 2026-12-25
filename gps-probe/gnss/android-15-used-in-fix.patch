@@ -1,0 +1,13 @@
+--- a/device/generic/goldfish/gnss/GnssHwListener.cpp
++++ b/device/generic/goldfish/gnss/GnssHwListener.cpp
+@@ -284,7 +284,9 @@
+         info->elevationDegrees = 0;
+         info->azimuthDegrees = 0;
+         info->carrierFrequencyHz = 1.59975e+09;
+-        info->svFlag = static_cast<int>(IGnssCallback::GnssSvFlags::HAS_CARRIER_FREQUENCY);
++        // Test image: simulate the flag for satellites reported with this fix.
++        info->svFlag = static_cast<int>(IGnssCallback::GnssSvFlags::HAS_CARRIER_FREQUENCY) |
++                       static_cast<int>(IGnssCallback::GnssSvFlags::USED_IN_FIX);
+     }
+ 
+     mSink.onGnssSvStatusCb(std::move(svInfo));
